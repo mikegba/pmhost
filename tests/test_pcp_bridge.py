@@ -53,6 +53,7 @@ class FakePmproxy:
                 {"name": "pmcd.pmie.eval.false", "instances": [{"instance": 4242, "value": 2 * n}]},
                 {"name": "pmcd.pmie.eval.unknown", "instances": [{"instance": 4242, "value": 0}]},
                 {"name": "pmcd.pmie.configfile", "instances": [{"instance": 4242, "value": "/etc/pcp/pmie/config.default"}]},
+                {"name": "disk.s2d.read_cache_hit_pct", "instances": [{"instance": None, "value": 99.5}]},
             ]
         }
 

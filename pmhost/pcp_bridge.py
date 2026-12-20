@@ -152,7 +152,9 @@ def _values_by_name(fetch: Dict[str, Any]) -> Dict[str, Dict[int, Any]]:
         if not isinstance(instances, list):
             raise BridgeError(f"pmproxy metric {metric['name']} has no instance list")
         out[metric["name"]] = {
-            int(i.get("instance", -1)): i.get("value") for i in instances if isinstance(i, dict)
+            (int(i["instance"]) if i.get("instance") is not None else -1): i.get("value")
+            for i in instances
+            if isinstance(i, dict)
         }
     return out
 
@@ -161,7 +163,11 @@ def _instance_names(indom: Dict[str, Any]) -> Dict[int, str]:
     instances = indom.get("instances")
     if not isinstance(instances, list):
         raise BridgeError("pmproxy indom answer has no 'instances' list")
-    return {int(i["instance"]): str(i["name"]) for i in instances if isinstance(i, dict) and "instance" in i and "name" in i}
+    return {
+        int(i["instance"]): str(i["name"])
+        for i in instances
+        if isinstance(i, dict) and i.get("instance") is not None and "name" in i
+    }
 
 
 # PCP's types for the whole-number metrics used (pminfo -d): numrules is a 32-bit unsigned int,
