@@ -560,6 +560,67 @@ def main() -> None:
             _hostile_data_check(browser, base_url)
             _modelled_psi_check(browser, base_url)
             _slo_values_check(browser, base_url)
+
+            # Verify 100% question-titled panels (41/41 containing '?') across Windows & Linux Grafana dashboards
+            from grafana.linux_dashboard import build_linux_dashboard
+            win_dash = build_dashboard()
+            for d_name, d_obj in [("windows", win_dash), ("linux", build_linux_dashboard(win_dash))]:
+                all_panels = [p for p in d_obj["panels"] if p.get("type") != "row"] + [
+                    sp for p in d_obj["panels"] if p.get("type") == "row" for sp in p.get("panels", [])
+                ]
+                non_q = [p["title"] for p in all_panels if "?" not in str(p.get("title", ""))]
+                assert len(all_panels) == 41 and not non_q, f"{d_name} Grafana non-question panels: {non_q}"
+
+            # Verify bidirectional URL state, pmfleet -> pmhost deep-link hydration, focus highlight & open-redirect guard
+            dl_page = browser.new_page(viewport={"width": 1920, "height": 1080})
+            dl_errors: list = []
+            _watch_errors(dl_page, "deep-link", dl_errors)
+            dl_page.goto(
+                f"{base_url}/slo?host=sql-prod-01&window=900&focus=storage&source=sim:disk_bottleneck&from_fleet=http://127.0.0.1:8775/slo?os=windows",
+                wait_until="networkidle",
+            )
+            dl_page.wait_for_timeout(350)
+            assert not dl_errors, f"Deep-link page errors: {dl_errors}"
+            assert dl_page.locator("#select-window").input_value() == "900"
+            assert not dl_page.locator("#target-host-banner").evaluate("el => el.classList.contains('hidden')")
+            assert "sql-prod-01" in dl_page.locator("#target-host-banner").inner_text()
+            assert not dl_page.locator("#return-to-fleet-link").evaluate("el => el.classList.contains('hidden')")
+            assert dl_page.locator("#band-5").evaluate("el => el.classList.contains('focus-highlight')")
+            nav_pill_href = dl_page.locator("#nav-pill").get_attribute("href") or ""
+            assert "window=900" in nav_pill_href and "host=sql-prod-01" in nav_pill_href
+
+            # Open-redirect & credential injection guard verification
+            for bad_ret in [
+                "http://evil.example/slo",
+                "http://127.0.0.1:9999/slo",
+                "http://user:pass@127.0.0.1:8775/slo",
+                "http://127.0.0.1:8775/admin",
+            ]:
+                dl_page.goto(f"{base_url}/slo?from_fleet={bad_ret}", wait_until="networkidle")
+                dl_page.wait_for_timeout(150)
+                assert dl_page.locator("#return-to-fleet-link").evaluate("el => el.classList.contains('hidden')"), (
+                    f"Open-redirect guard failed to reject {bad_ret}"
+                )
+
+            # Zero clipped diagnostic text elements at 1920x1080 on / and /slo
+            clip_js = """() => {
+                const clipped = [];
+                document.querySelectorAll('td, div, span, p').forEach(el => {
+                    const cs = window.getComputedStyle(el);
+                    if (cs.overflowX === 'hidden' && cs.textOverflow === 'ellipsis' && el.clientWidth > 0 && el.scrollWidth > el.clientWidth + 2) {
+                        clipped.push({ tag: el.tagName, text: (el.innerText || '').slice(0, 60), sw: el.scrollWidth, cw: el.clientWidth });
+                    }
+                });
+                return clipped;
+            }"""
+            for chk_path in ["/", "/slo"]:
+                dl_page.goto(f"{base_url}{chk_path}", wait_until="networkidle")
+                dl_page.wait_for_timeout(300)
+                clipped = dl_page.evaluate(clip_js)
+                assert not clipped, f"{chk_path} @ 1920x1080 has clipped text elements: {clipped[:5]}"
+            dl_page.close()
+            print("[Deep-Link, Open-Redirect & 1080p Wrapping] All Wave 1-5 UX contract assertions passed!")
+
             browser.close()
             print("[VALIDATION PASS] All Grafana CI lint & Playwright 4K landscape assertions passed with 0 errors!")
     finally:

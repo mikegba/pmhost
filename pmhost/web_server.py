@@ -24,6 +24,7 @@ _UI_DIR = Path(__file__).resolve().parent / "ui"
 _UI_PILL_PATH = _UI_DIR / "index.html"
 _UI_SLO_PATH = _UI_DIR / "slo.html"
 _UI_TAILWIND_PATH = _UI_DIR / "tailwind.css"
+_UI_SHARED_UX_PATH = _UI_DIR / "shared_ux.js"
 _HTML_CSP = (
     "default-src 'self'; "
     "script-src 'self' 'unsafe-inline'; "
@@ -76,6 +77,8 @@ class StatsHandler(BaseHTTPRequestHandler):
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
             if extra_headers:
                 for k, v in extra_headers.items():
                     self.send_header(k, v)
@@ -128,6 +131,9 @@ class StatsHandler(BaseHTTPRequestHandler):
             elif clean_path == "/static/tailwind.css":
                 css = _UI_TAILWIND_PATH.read_bytes()
                 self._safe_write(200, "text/css; charset=utf-8", css)
+            elif clean_path in ("/static/shared_ux.js", "/shared_ux.js"):
+                js = _UI_SHARED_UX_PATH.read_bytes()
+                self._safe_write(200, "application/javascript; charset=utf-8", js)
             elif clean_path == "/favicon.ico":
                 self.send_response(204)
                 self.end_headers()
