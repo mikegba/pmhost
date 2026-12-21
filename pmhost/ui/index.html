@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>pmhost — PCP Windows Live Telemetry, PSI &amp; Per-Socket Monitor</title>
   <link rel="stylesheet" href="/static/tailwind.css" />
+  <script src="/static/shared_ux.js"></script>
   <style>
     body {
       background-color: #0b0f17;
@@ -19,6 +20,11 @@
       background: #0f141d;
       border-color: #1f293d;
     }
+    .verdict-ok { background: rgba(16, 185, 129, 0.12); border-color: rgba(16, 185, 129, 0.45); color: #34d399; }
+    .verdict-watch { background: rgba(2, 132, 199, 0.14); border-color: rgba(56, 189, 248, 0.45); color: #38bdf8; }
+    .verdict-warn { background: rgba(217, 119, 6, 0.15); border-color: rgba(245, 158, 11, 0.55); color: #fbbf24; }
+    .verdict-crit { background: rgba(225, 29, 72, 0.18); border-color: rgba(244, 63, 94, 0.65); color: #fb7185; }
+    .verdict-unknown { background: rgba(163, 113, 247, 0.18); border-color: rgba(163, 113, 247, 0.55); color: #c4b5fd; }
   </style>
 </head>
 <body class="min-h-screen px-4 py-2.5 select-none antialiased">
@@ -39,16 +45,27 @@
             <span class="text-sm font-bold" id="host-title">pmhost — Live Windows Telemetry</span>
             <span id="host-clock" class="ml-2 text-xs font-mono text-slate-400"></span>
           </div>
+          <a id="return-to-fleet-link" href="#" class="hidden px-2.5 py-0.5 rounded-lg text-xs font-mono font-bold bg-indigo-500/20 hover:bg-indigo-500/30 text-indigo-300 border border-indigo-400/50 transition">
+            ← Return to pmfleet Cohort
+          </a>
+          <span id="target-host-banner" class="hidden px-2.5 py-0.5 rounded-lg text-xs font-mono font-bold bg-amber-500/15 text-amber-300 border border-amber-500/40"></span>
         </div>
 
         <!-- Time Window & Update Rate Dropdowns + App 2 Switcher -->
         <div class="flex flex-wrap items-center gap-2 text-xs font-mono">
+          <nav class="flex items-center gap-1" aria-label="pmhost views">
+            <a id="nav-pill" data-preserve-query="true" href="/" class="px-2.5 py-1 rounded-lg font-bold bg-sky-500/20 text-sky-300 border border-sky-400 transition">App 1: Pill (/)</a>
+            <a id="nav-slo" data-preserve-query="true" href="/slo" class="px-2.5 py-1 rounded-lg font-bold bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/40 transition shadow">App 2: 9-Band SLO (/slo) →</a>
+          </nav>
+
           <label class="flex items-center gap-1.5 glass-panel border rounded-lg px-2.5 py-1">
             <span class="text-slate-400">Time Window:</span>
             <select id="select-window" onchange="onWindowChange(this.value)" class="bg-transparent text-sky-300 font-bold focus:outline-none cursor-pointer">
               <option value="30" class="bg-slate-900">Last 30s</option>
               <option value="60" selected class="bg-slate-900">Last 1m (60s)</option>
+              <option value="120" class="bg-slate-900">Last 2m</option>
               <option value="300" class="bg-slate-900">Last 5m</option>
+              <option value="600" class="bg-slate-900">Last 10m</option>
               <option value="900" class="bg-slate-900">Last 15m</option>
               <option value="1800" class="bg-slate-900">Last 30m</option>
               <option value="3600" class="bg-slate-900">Last 1h</option>
@@ -59,31 +76,49 @@
             <span class="text-slate-400">Update Rate:</span>
             <select id="select-refresh" onchange="onRefreshChange(this.value)" class="bg-transparent text-emerald-300 font-bold focus:outline-none cursor-pointer">
               <option value="500" class="bg-slate-900">0.5s (Fast)</option>
-              <option value="1000" selected class="bg-slate-900">1s (Live)</option>
-              <option value="2000" class="bg-slate-900">2s</option>
+              <option value="1000" class="bg-slate-900">1s (Live)</option>
+              <option value="2000" selected class="bg-slate-900">2s</option>
               <option value="5000" class="bg-slate-900">5s</option>
               <option value="10000" class="bg-slate-900">10s</option>
               <option value="0" class="bg-slate-900">Paused</option>
             </select>
           </label>
 
-          <a href="/slo" class="px-3 py-1 rounded-lg font-bold bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/40 transition shadow">
-            Open App 2: 9-Band SLO Dashboard (/slo) →
-          </a>
+          <button id="btn-glossary" type="button" onclick="document.getElementById('glossary-drawer').open = !document.getElementById('glossary-drawer').open" class="px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-700 text-sky-400 hover:bg-slate-800">
+            📖 Glossary ▾
+          </button>
+
+          <span id="poll-status-badge" class="px-2 py-0.5 rounded text-[10px] font-mono font-bold border border-emerald-500/40 bg-emerald-500/15 text-emerald-300">Live 2s</span>
         </div>
       </div>
 
       <div class="flex flex-wrap items-center justify-between gap-2 text-xs border-t border-slate-800/80 pt-1.5">
         <div class="flex flex-wrap items-center gap-1.5">
           <span class="text-slate-400">Telemetry Source:</span>
-          <button onclick="setSource('live')" id="src-live" class="px-2.5 py-0.5 rounded-lg font-mono border transition"></button>
-          <button onclick="setSource('io_stall')" id="src-io_stall" class="px-2.5 py-0.5 rounded-lg font-mono border transition"></button>
-          <button onclick="setSource('mem_thrash')" id="src-mem_thrash" class="px-2.5 py-0.5 rounded-lg font-mono border transition"></button>
-          <button onclick="setSource('dpc_storm')" id="src-dpc_storm" class="px-2.5 py-0.5 rounded-lg font-mono border transition"></button>
+          <button onclick="setSource('live')" id="src-live" class="sim-btn px-2.5 py-0.5 rounded-lg font-mono border transition"></button>
+          <button onclick="setSource('io_stall')" id="src-io_stall" class="sim-btn px-2.5 py-0.5 rounded-lg font-mono border transition"></button>
+          <button onclick="setSource('mem_thrash')" id="src-mem_thrash" class="sim-btn px-2.5 py-0.5 rounded-lg font-mono border transition"></button>
+          <button onclick="setSource('dpc_storm')" id="src-dpc_storm" class="sim-btn px-2.5 py-0.5 rounded-lg font-mono border transition"></button>
+          <button onclick="setSource('stale_unknown')" id="src-stale_unknown" class="sim-btn px-2.5 py-0.5 rounded-lg font-mono border transition"></button>
         </div>
-        <span id="window-badge" class="text-[11px] font-mono text-slate-400">Window: Last 1m (60s) • Poll: 1s</span>
+        <span id="window-badge" class="text-[11px] font-mono text-slate-400">Window: Last 1m (60s) • Poll: 2s</span>
       </div>
+
+      <details id="glossary-drawer" class="glass-panel border rounded-xl p-2.5 text-xs">
+        <summary class="cursor-pointer list-none flex items-center justify-between font-mono text-[11px] text-slate-300">
+          <span><strong>📖 Six-Lens Holistic Health, Severity &amp; PSI Glossary</strong></span>
+          <span class="text-sky-400">▼ Expand / Collapse</span>
+        </summary>
+        <div class="grid grid-cols-1 md:grid-cols-3 gap-3 pt-2 mt-2 border-t border-slate-800 text-[11px] text-slate-300 leading-relaxed">
+          <div><strong class="text-sky-300 font-mono">Six Holistic Lenses:</strong> 1. Resource Impact • 2. Software Currency • 3. Patch &amp; Security Currency • 4. Configuration Posture • 5. Security &amp; Defensiveness • 6. Observability Posture (Diagnosable / Partial / Blind).</div>
+          <div><strong class="text-emerald-300 font-mono">Holistic Verdicts:</strong> Healthy • Watch • At risk • Unhealthy • Unknown / Blind (&gt;30s stale or missing telemetry).</div>
+          <div><strong class="text-purple-300 font-mono">PSI:</strong> Percentage of wall-clock time tasks are stalled waiting on <code class="text-sky-300">cpu.pressure</code>, <code class="text-purple-300">mem.pressure</code>, or <code class="text-amber-300">io.pressure</code>.</div>
+        </div>
+      </details>
     </div>
+
+    <!-- Band 0.5: Six-Lens Holistic Verdict Strip (Parity with /slo — PF-08) -->
+    <div id="holistic-six-lens-strip" class="glass-card border border-slate-800 rounded-xl px-3.5 py-2 text-xs font-mono shadow-lg"></div>
 
     <!-- WIDESCREEN TIER 1: Side-by-Side Good-Minute SLO Strip (5 cols) + 7-Module Menu-Bar Pill & PSI Legend (7 cols) -->
     <div class="grid grid-cols-1 xl:grid-cols-12 gap-3 items-stretch">
@@ -169,9 +204,13 @@
 
   <script>
     let activeSource = "live";
+    let canonicalSource = "auto";
     let activeModule = "cpu";
     let selectedWindowSec = 60;
-    let selectedRefreshMs = 1000;
+    let selectedRefreshMs = 2000;
+    let targetHostParam = "";
+    let focusParam = "";
+    let fromFleetUrl = "";
     let pollTimerId = null;
     let liveData = null;
     let catalog = {};
@@ -216,36 +255,68 @@
       staticOsTextApplied = true;
     }
 
-    (function initApp1UrlParams() {
+    function currentHostUiState() {
+      return {
+        window: String(selectedWindowSec),
+        refresh: String(selectedRefreshMs),
+        source: canonicalSource || "auto",
+        host: targetHostParam || "",
+        focus: focusParam || "",
+        from_fleet: fromFleetUrl || ""
+      };
+    }
+
+    function renderTargetAndReturnBadges() {
+      const retEl = document.getElementById("return-to-fleet-link");
+      if (retEl) {
+        const safeRet = validateReturnUrl(fromFleetUrl);
+        if (safeRet) {
+          retEl.href = safeRet;
+          retEl.classList.remove("hidden");
+        } else {
+          retEl.classList.add("hidden");
+        }
+      }
+      const bannerEl = document.getElementById("target-host-banner");
+      if (bannerEl) {
+        if (targetHostParam) {
+          bannerEl.textContent = `Viewing Target Host: ${targetHostParam} · Source: ${canonicalSource}`;
+          bannerEl.classList.remove("hidden");
+        } else {
+          bannerEl.classList.add("hidden");
+        }
+      }
+    }
+
+    function initApp1UrlParams() {
+      const st = readHostUrlState();
+      selectedWindowSec = parseInt(st.window, 10) || 60;
+      selectedRefreshMs = parseInt(st.refresh, 10);
+      if (Number.isNaN(selectedRefreshMs)) selectedRefreshMs = 2000;
+      canonicalSource = st.source || "auto";
+      activeSource = PMHostUX.sourceToPresetKey(canonicalSource);
+      targetHostParam = st.host || "";
+      focusParam = st.focus || "";
+      fromFleetUrl = st.from_fleet || "";
       const params = new URLSearchParams(window.location.search);
-      if (params.has("window")) {
-        const w = parseInt(params.get("window"), 10);
-        if ([30, 60, 300, 900, 1800, 3600].includes(w)) selectedWindowSec = w;
-      }
-      if (params.has("refresh")) {
-        const r = parseInt(params.get("refresh"), 10);
-        if ([0, 500, 1000, 2000, 5000, 10000].includes(r)) selectedRefreshMs = r;
-      }
-      if (params.has("mode")) {
-        const m = params.get("mode");
-        if (["live", "io_stall", "mem_thrash", "dpc_storm"].includes(m)) activeSource = m;
-      }
       if (params.has("module")) {
         const mod = params.get("module");
         if (["cpu", "memory", "disk", "network", "psi", "pmie", "slo"].includes(mod)) activeModule = mod;
       }
-      window.addEventListener("DOMContentLoaded", () => {
-        const wSel = document.getElementById("select-window");
-        const rSel = document.getElementById("select-refresh");
-        if (wSel) wSel.value = String(selectedWindowSec);
-        if (rSel) rSel.value = String(selectedRefreshMs);
-      });
-    })();
+      const wSel = document.getElementById("select-window");
+      const rSel = document.getElementById("select-refresh");
+      if (wSel) wSel.value = String(selectedWindowSec);
+      if (rSel) rSel.value = String(selectedRefreshMs);
+      renderTargetAndReturnBadges();
+      syncHostStateToUrl(currentHostUiState());
+    }
 
     const WINDOW_LABELS = {
       30: { title: "Last 30s", left: "-30s", mid: "-15s" },
       60: { title: "Last 1m (60s)", left: "-1m", mid: "-30s" },
+      120: { title: "Last 2m", left: "-2m", mid: "-1m" },
       300: { title: "Last 5m", left: "-5m", mid: "-2.5m" },
+      600: { title: "Last 10m", left: "-10m", mid: "-5m" },
       900: { title: "Last 15m", left: "-15m", mid: "-7.5m" },
       1800: { title: "Last 30m", left: "-30m", mid: "-15m" },
       3600: { title: "Last 1h", left: "-1h", mid: "-30m" }
@@ -356,6 +427,14 @@
           }
           return c;
         }
+      },
+      stale_unknown: {
+        label: "Sim: Stale (>30s UNKNOWN)",
+        override: (d) => {
+          const c = JSON.parse(JSON.stringify(d));
+          c._simulated_stale = true;
+          return c;
+        }
       }
     };
 
@@ -363,18 +442,31 @@
       const wMeta = WINDOW_LABELS[selectedWindowSec] || WINDOW_LABELS[60];
       const rTxt = selectedRefreshMs === 0 ? "Paused" : `${selectedRefreshMs / 1000}s`;
       document.getElementById("window-badge").textContent = `Window: ${wMeta.title} • Poll: ${rTxt}`;
+      const psb = document.getElementById("poll-status-badge");
+      if (psb) {
+        if (selectedRefreshMs === 0) {
+          psb.textContent = "⏸ Paused";
+          psb.className = "px-2 py-0.5 rounded text-[10px] font-mono font-bold border border-slate-600 bg-slate-800 text-slate-300";
+        } else {
+          psb.textContent = `Live ${selectedRefreshMs / 1000}s`;
+          psb.className = "px-2 py-0.5 rounded text-[10px] font-mono font-bold border border-emerald-500/40 bg-emerald-500/15 text-emerald-300";
+        }
+      }
     }
 
     function onWindowChange(val) {
       selectedWindowSec = parseInt(val, 10) || 60;
       updateWindowBadge();
+      syncHostStateToUrl(currentHostUiState());
       if (liveData) renderDashboard(getEffectiveData());
       pollStats();
     }
 
     function onRefreshChange(val) {
       selectedRefreshMs = parseInt(val, 10);
+      if (Number.isNaN(selectedRefreshMs)) selectedRefreshMs = 2000;
       updateWindowBadge();
+      syncHostStateToUrl(currentHostUiState());
       if (pollTimerId) {
         clearInterval(pollTimerId);
         pollTimerId = null;
@@ -426,9 +518,12 @@
     }
 
     function setSource(src) {
-      activeSource = src;
-      if (src === "io_stall" || src === "mem_thrash") activeModule = "psi";
-      if (src === "dpc_storm") activeModule = "cpu";
+      canonicalSource = PMHostUX.presetKeyToSource(src);
+      activeSource = PMHostUX.sourceToPresetKey(canonicalSource);
+      if (activeSource === "io_stall" || activeSource === "mem_thrash") activeModule = "psi";
+      if (activeSource === "dpc_storm") activeModule = "cpu";
+      renderTargetAndReturnBadges();
+      syncHostStateToUrl(currentHostUiState());
       if (liveData) renderDashboard(getEffectiveData());
     }
 
@@ -621,15 +716,47 @@
         ["live", "LIVE (Native + PCP)"],
         ["io_stall", "Sim: I/O Stall (PSI-03)"],
         ["mem_thrash", "Sim: Mem Thrash (PSI-02)"],
-        ["dpc_storm", osText("Sim: DPC Storm (PSI-04)", "Sim: IRQ/Softirq Storm (PSI-04)")]
+        ["dpc_storm", osText("Sim: DPC Storm (PSI-04)", "Sim: IRQ/Softirq Storm (PSI-04)")],
+        ["stale_unknown", "Sim: Stale (>30s UNKNOWN)"]
       ];
       srcs.forEach(([k, label]) => {
         const b = document.getElementById(`src-${k}`);
+        if (!b) return;
         b.textContent = label;
         b.className = k === activeSource
-          ? "px-2.5 py-1 rounded-lg font-mono text-xs border border-sky-400 bg-sky-500/20 text-sky-300 font-bold"
-          : "px-2.5 py-1 rounded-lg font-mono text-xs border border-slate-800 bg-[#0f141d] text-slate-400 hover:text-slate-200";
+          ? "sim-btn px-2.5 py-1 rounded-lg font-mono text-xs border border-sky-400 bg-sky-500/20 text-sky-300 font-bold"
+          : "sim-btn px-2.5 py-1 rounded-lg font-mono text-xs border border-slate-800 bg-[#0f141d] text-slate-400 hover:text-slate-200";
       });
+
+      // Band 0.5: Six-Lens Holistic Verdict Strip (PF-08)
+      const isStale = Boolean(d._simulated_stale) || (typeof d.age_seconds === "number" && d.age_seconds > 30);
+      const hol = d.holistic || {};
+      const hlenses = hol.lenses || {};
+      const anyImpact = Object.values(d.psi_themes || {}).some(th => th && th.level === "impact");
+      const effHolVerdict = isStale ? "Unknown" : (hol.verdict || (anyImpact ? "Unhealthy" : "Healthy"));
+      const holBadgeCls = effHolVerdict === "Healthy" ? "verdict-ok"
+        : (effHolVerdict === "Unhealthy" ? "verdict-crit"
+        : (effHolVerdict === "Unknown" ? "verdict-unknown"
+        : (effHolVerdict === "Watch" ? "verdict-watch" : "verdict-warn")));
+      const l1Val = isStale ? "Unknown" : (anyImpact ? "Impaired" : (hlenses.lens1_impact || "Unimpaired"));
+      const l6Val = isStale ? "Blind" : (hlenses.lens6_observability || (isModelled(d, "psi") ? "Partial" : "Diagnosable"));
+      const holStrip = document.getElementById("holistic-six-lens-strip");
+      if (holStrip) {
+        holStrip.innerHTML = `
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex flex-wrap items-center gap-1.5">
+              <span class="px-2 py-0.5 rounded font-bold border ${holBadgeCls}">Holistic: ${effHolVerdict}</span>
+              <span class="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 text-slate-300">1.Resource: <strong>${l1Val}</strong></span>
+              <span class="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800 text-slate-300">2.Currency: <strong>${hlenses.lens2_software || "Current"}</strong></span>
+              <span class="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800 text-slate-300">3.Patch/KEV: <strong>${hlenses.lens3_patch || "Patched"}</strong></span>
+              <span class="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800 text-slate-300">4.Config: <strong>${hlenses.lens4_config || "Sound"}</strong></span>
+              <span class="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800 text-slate-300">5.Defense: <strong>${hlenses.lens5_security || "Hardened"}</strong></span>
+              <span class="px-1.5 py-0.5 rounded border ${l6Val === 'Blind' ? 'verdict-unknown font-bold' : 'bg-slate-900 border-slate-800 text-slate-300'}">6.Observability: <strong>${l6Val}</strong></span>
+            </div>
+            <span class="text-[11px] ${isStale ? 'text-purple-300 font-bold' : 'text-slate-400'}">${isStale ? 'STALE (&gt;30s) • Telemetry Blind' : 'Six-Lens Holistic Health'}</span>
+          </div>
+        `;
+      }
 
       const themes = d.psi_themes;
       const firedRules = d.pmie_rules.filter(r => r.fired);
@@ -813,9 +940,9 @@
           : "border-slate-800 glass-panel text-slate-400";
         const unmeasured = String(r.value || "").startsWith("not measured");
         return `
-          <div data-metric="${r.metric}" onmouseenter="showTooltip(this.dataset.metric)" class="p-2 rounded-xl border ${cls} flex items-center justify-between text-xs font-mono cursor-pointer">
-            <span class="font-bold truncate">${r.id} • ${r.name}</span>
-            <span class="font-bold shrink-0 ml-2">${r.fired ? `[${r.severity}] ${r.value}` : (unmeasured ? `NOT JUDGED (${r.value})` : `OK (${r.value})`)}</span>
+          <div data-metric="${r.metric}" onmouseenter="showTooltip(this.dataset.metric)" class="p-2 rounded-xl border ${cls} flex flex-wrap items-center justify-between gap-1 text-xs font-mono cursor-pointer">
+            <span class="font-bold whitespace-normal break-words">${r.id} • ${r.name}</span>
+            <span class="font-bold shrink-0">${r.fired ? `[${r.severity}] ${r.value}` : (unmeasured ? `NOT JUDGED (${r.value})` : `OK (${r.value})`)}</span>
           </div>
         `;
       }).join("");
@@ -883,9 +1010,9 @@
               <div class="font-bold uppercase tracking-wider text-slate-400">Top CPU Processes (process.psinfo.cpu_time)</div>
               <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2">
                 ${d.processes.top_cpu.slice(0, 6).map(p => `
-                  <div class="px-3 py-1.5 rounded-lg glass-panel border flex justify-between font-mono">
-                    <span class="font-semibold text-slate-200 truncate">${p.name} <span class="text-slate-500">(${p.pid})</span></span>
-                    <span class="font-bold text-sky-400 shrink-0 ml-2">${p.cpu_pct.toFixed(1)}% • ${p.rss_mb.toFixed(0)}M</span>
+                  <div class="px-3 py-1.5 rounded-lg glass-panel border flex flex-wrap justify-between gap-1 font-mono">
+                    <span class="font-semibold text-slate-200 whitespace-normal break-words">${p.name} <span class="text-slate-500">(${p.pid})</span></span>
+                    <span class="font-bold text-sky-400 shrink-0">${p.cpu_pct.toFixed(1)}% • ${p.rss_mb.toFixed(0)}M</span>
                   </div>
                 `).join("")}
               </div>
@@ -947,9 +1074,9 @@
               <div class="font-bold uppercase tracking-wider text-slate-400">Top Memory Working Set (process.memory.rss)</div>
               <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2">
                 ${d.processes.top_mem.slice(0, 6).map(p => `
-                  <div class="px-3 py-1.5 rounded-lg glass-panel border flex justify-between font-mono">
-                    <span class="font-semibold text-slate-200 truncate">${p.name} <span class="text-slate-500">(${p.pid} • ${p.threads}t)</span></span>
-                    <span class="font-bold text-emerald-400 shrink-0 ml-2">${p.rss_mb.toFixed(1)} MB</span>
+                  <div class="px-3 py-1.5 rounded-lg glass-panel border flex flex-wrap justify-between gap-1 font-mono">
+                    <span class="font-semibold text-slate-200 whitespace-normal break-words">${p.name} <span class="text-slate-500">(${p.pid} • ${p.threads}t)</span></span>
+                    <span class="font-bold text-emerald-400 shrink-0">${p.rss_mb.toFixed(1)} MB</span>
                   </div>
                 `).join("")}
               </div>
@@ -1016,9 +1143,9 @@
               <div class="font-bold uppercase tracking-wider text-slate-400">Live Per-Socket TCP Connections (network.persocket.process_name)</div>
               <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2">
                 ${n.sockets.slice(0, 6).map(sk => `
-                  <div onmouseenter="showTooltip('network.persocket.process_name')" class="px-3 py-1.5 rounded-lg glass-panel border flex items-center justify-between font-mono cursor-pointer hover:border-sky-500/40">
-                    <span class="font-bold text-sky-400 truncate">${sk.process} <span class="text-slate-500">(${sk.pid})</span></span>
-                    <span class="text-emerald-400 font-bold shrink-0 ml-2">${sk.rtt_ms == null ? "RTT n/a" : `${sk.rtt_ms}ms`} • ${sk.state}</span>
+                  <div onmouseenter="showTooltip('network.persocket.process_name')" class="px-3 py-1.5 rounded-lg glass-panel border flex flex-wrap items-center justify-between gap-1 font-mono cursor-pointer hover:border-sky-500/40">
+                    <span class="font-bold text-sky-400 whitespace-normal break-words">${sk.process} <span class="text-slate-500">(${sk.pid})</span></span>
+                    <span class="text-emerald-400 font-bold shrink-0">${sk.rtt_ms == null ? "RTT n/a" : `${sk.rtt_ms}ms`} • ${sk.state}</span>
                   </div>
                 `).join("")}
               </div>
@@ -1126,11 +1253,11 @@
                   unknown: "border-slate-600 bg-slate-500/10 text-slate-300"
                 }[k];
                 return `
-                  <div class="p-2 rounded-xl border ${cls} flex items-center justify-between font-mono">
-                    <div class="truncate">
+                  <div class="p-2 rounded-xl border ${cls} flex flex-wrap items-center justify-between gap-1 font-mono">
+                    <div class="min-w-0 whitespace-normal break-words">
                       <span class="font-bold text-sky-400">${s.id}</span>
                       <span class="font-semibold ml-1">${s.name}</span>
-                      <div class="text-[10px] text-slate-400 truncate">${s.detail}</div>
+                      <div class="text-[10px] text-slate-400 whitespace-normal break-words">${s.detail}</div>
                     </div>
                     <span class="font-bold shrink-0 ml-2 ${{ good: 'text-emerald-400', bad: 'text-rose-400', unknown: 'text-slate-400' }[k]}">
                       ${{ good: 'GOOD', bad: 'BREACH', unknown: 'NOT JUDGED' }[k]} ${fmtMeasured(s.compliance_pct, 1, "%")} / ${s.objective_pct}%
@@ -1208,9 +1335,12 @@
       }
     }
 
+    initApp1UrlParams();
     updateWindowBadge();
     pollStats().then(() => showTooltip("kernel.all.cpu.util.total"));
-    pollTimerId = setInterval(pollStats, selectedRefreshMs);
+    if (selectedRefreshMs > 0) {
+      pollTimerId = setInterval(pollStats, selectedRefreshMs);
+    }
   </script>
 </body>
 </html>

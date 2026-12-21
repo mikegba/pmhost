@@ -14,6 +14,7 @@ OS-specific wording goes through ``_os_text(windows, linux)``, keyed on the snap
 from __future__ import annotations
 
 import tkinter as tk
+import webbrowser
 from typing import Dict, List, Optional, Tuple
 from .collector import create_collector
 from .pcp_bridge import describe as describe_pcp
@@ -92,12 +93,13 @@ def popover_badge_width(label: str) -> int:
 class PmhostDesktopApp:
     """Frameless menu-bar micro-widget pill + PCP-aware popover flyouts."""
 
-    PILL_W = 630
+    PILL_W = 810
     PILL_H = 40
     POP_W = 430
     POP_H = 510
 
-    def __init__(self) -> None:
+    def __init__(self, web_port: int = 8765) -> None:
+        self.web_port = web_port
         self.collector = create_collector(history_len=60)
         self.latest: Dict = self.collector.sample()
         self.active_module: Optional[str] = None
@@ -343,6 +345,46 @@ class PmhostDesktopApp:
         c.create_text(546, 11, text="RULES", fill=TEXT_MUTED, font=("Segoe UI", 7, "bold"), anchor="w")
         c.create_oval(546, 21, 554, 29, fill=pmie_col, outline="")
         c.create_text(560, 25, text=f"{n_fired} ALERT{'S' if n_fired != 1 else ''}", fill=pmie_col, font=("Consolas", 8, "bold"), anchor="w")
+        c.create_line(629, 6, 629, 34, fill=BORDER_COLOR)
+
+        # 7. Six-Lens Holistic Verdict Pill (PF-10)
+        hol = d.get("holistic") or {}
+        hol_verdict = str(hol.get("verdict") or ("Unhealthy" if has_crit else ("Watch" if n_fired > 0 else "Healthy")))
+        hol_color_map = {
+            "Healthy": ACCENT_GREEN,
+            "Watch": ACCENT_BLUE,
+            "At risk": ACCENT_AMBER,
+            "Unhealthy": ACCENT_RED,
+            "Unknown": "#a371f7",
+        }
+        hol_col = hol_color_map.get(hol_verdict, ACCENT_BLUE)
+        c.create_rectangle(635, 6, 744, self.PILL_H - 6, fill=BG_PANEL, outline=hol_col, width=1, tags=("holistic_badge",))
+        c.create_text(
+            689,
+            self.PILL_H // 2,
+            text=f"Holistic: {hol_verdict}",
+            fill=hol_col,
+            font=("Consolas", 8, "bold"),
+            anchor="center",
+            tags=("holistic_badge",),
+        )
+
+        # 8. 1-Click Web /slo Launcher Button (PF-10)
+        c.create_rectangle(750, 6, 804, self.PILL_H - 6, fill="#102a3d", outline=ACCENT_BLUE, width=1, tags=("open_slo_web",))
+        c.create_text(
+            777,
+            self.PILL_H // 2,
+            text="SLO ↗",
+            fill=ACCENT_BLUE,
+            font=("Consolas", 8, "bold"),
+            anchor="center",
+            tags=("open_slo_web",),
+        )
+        c.tag_bind(
+            "open_slo_web",
+            "<Button-1>",
+            lambda _e: webbrowser.open(f"http://127.0.0.1:{self.web_port}/slo?window=300"),
+        )
 
     def _draw_sparkline(self, c: tk.Canvas, x: int, y: int, w: int, h: int, series: list, color: str, max_val: float = 100.0) -> None:
         """Draw ``series`` as a line; None entries are gaps (no sample), drawn as breaks."""

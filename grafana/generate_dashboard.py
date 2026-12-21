@@ -260,7 +260,7 @@ def build_dashboard() -> Dict[str, Any]:
                 ),
                 "mode": "markdown",
             },
-            "title": "0. Header — Purpose, Audience, Time Zone & Navigation",
+            "title": "0. Header — What is this dashboard's purpose, audience, time zone & navigation?",
             "type": "text",
         }
     )
@@ -268,7 +268,7 @@ def build_dashboard() -> Dict[str, Any]:
     panels.append(
         _stat_verdict_panel(
             panel_id=2,
-            title="Coverage, Freshness & Privilege Mode (Reporting N of M)",
+            title="Is telemetry fresh, privileged, and reporting N of M hosts? (Coverage & Freshness)",
             subtitle_and_desc=(
                 "Subtitle: Telemetry freshness (<=30s), 6-domain coverage, PSI availability, and ESTATS privilege mode | Bad direction: Stale (>30s) or <6 domains -> Grey Unknown.\n"
                 "PCP Metrics: pmcd.agent.status, kernel.all.uptime, pmda.elevated, pmcd.pmie.numrules"
@@ -417,7 +417,7 @@ def build_dashboard() -> Dict[str, Any]:
     panels.append(
         _table_panel(
             panel_id=6,
-            title="1D. Per-SLI Compliance, Error Budget & Unknown Minute Share (Worst-First Table)",
+            title="1D. Which individual SLIs are breaching compliance, budget, or unknown share? (Worst-First Table)",
             subtitle_and_desc=(
                 "Subtitle: All 10 SLIs (SLI-A1..A7 Availability + SLI-B1..B3 Intent) with 28d % Good Minutes, Budget Left (min), Last-1h Bad Mins, and Unknown Share % (>5% = Low Confidence) | Bad direction: lower compliance or >5% unknown."
             ),
@@ -497,7 +497,7 @@ def build_dashboard() -> Dict[str, Any]:
     panels.append(
         _stat_verdict_panel(
             panel_id=8,
-            title="2B. Availability Lens: Telemetry & Rule Engine",
+            title="2B. Is the Availability Lens telemetry and rule engine healthy?",
             subtitle_and_desc=(
                 "Subtitle: Is the observability service (pmcd, pmda_windows, pmda_sockets, pmie, pmhost) alive, fresh, and <2% CPU overhead? | Bad direction: Warning/Critical."
             ),
@@ -517,7 +517,7 @@ def build_dashboard() -> Dict[str, Any]:
     panels.append(
         _stat_verdict_panel(
             panel_id=9,
-            title="2C. Intent Lens: 6-Domain Coverage, Attribution & ESTATS",
+            title="2C. Is the Intent Lens covering all 6 domains, attribution & ESTATS?",
             subtitle_and_desc=(
                 "Subtitle: Did the system deliver all 6 domains, resolve culprit PIDs/sockets in the same minute, and honor the ESTATS privilege contract? | Bad direction: Warning/Critical."
             ),
@@ -1486,7 +1486,7 @@ def build_dashboard() -> Dict[str, Any]:
     context_panels: List[Dict[str, Any]] = [
         _timeseries_panel(
             panel_id=39,
-            title="8A. Context — Host CPU Utilization Breakdown (User, Kernel, Total %) & Clock MHz",
+            title="8A. How is Host CPU time split across User, Kernel, Total %, and Clock MHz? (Context)",
             subtitle_and_desc=(
                 "Subtitle: Elastic CPU utilization (context only — high CPU with 0% CPU pressure is healthy work, not an incident) | Bad direction: context only.\n"
                 "PCP Metrics: kernel.all.cpu.util.total, kernel.all.cpu.util.user, kernel.all.cpu.util.sys"
@@ -1506,7 +1506,7 @@ def build_dashboard() -> Dict[str, Any]:
         ),
         _timeseries_panel(
             panel_id=40,
-            title="8B. Context — Physical Memory Breakdown (Used, Standby Cache, Available)",
+            title="8B. How is Physical Memory split across Used, Standby Cache, and Available? (Context)",
             subtitle_and_desc=(
                 "Subtitle: Elastic physical RAM allocation (In-Use Working Set vs Standby Cache vs Available) | Bad direction: context only.\n"
                 "PCP Metrics: mem.util.used, mem.util.cached, mem.util.available, mem.physmem"
@@ -1526,7 +1526,7 @@ def build_dashboard() -> Dict[str, Any]:
         ),
         _timeseries_panel(
             panel_id=41,
-            title="8C. Context — Physical Disk Read & Write Throughput (Bytes/sec)",
+            title="8C. What is the Physical Disk Read and Write Throughput (Bytes/sec)? (Context)",
             subtitle_and_desc=(
                 "Subtitle: Aggregate storage read and write throughput (demand normaliser for storage latency) | Bad direction: context only.\n"
                 "PCP Metrics: disk.all.read_bytes, disk.all.write_bytes"
@@ -1545,7 +1545,7 @@ def build_dashboard() -> Dict[str, Any]:
         ),
         _timeseries_panel(
             panel_id=42,
-            title="8D. Context — Network Interface RX/TX Throughput & Per-Socket Segment Rate",
+            title="8D. What is the Network Interface RX/TX Throughput & Per-Socket Segment Rate? (Context)",
             subtitle_and_desc=(
                 "Subtitle: Network interface byte throughput and per-socket TCP segment rate (demand normaliser for retransmit ratio) | Bad direction: context only.\n"
                 "PCP Metrics: network.interface.in.bytes, network.interface.out.bytes, network.tcp.outsegs"

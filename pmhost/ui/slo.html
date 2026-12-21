@@ -5,7 +5,19 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>pmhost App 2 — 9-Band Good-Minute SLO &amp; P50/P99 Time-Series Health Dashboard</title>
   <link rel="stylesheet" href="/static/tailwind.css" />
+  <script src="/static/shared_ux.js"></script>
   <style>
+    .focus-highlight {
+      outline: 2px solid #38bdf8;
+      box-shadow: 0 0 0 4px rgba(56, 189, 248, 0.28);
+      transition: box-shadow 0.3s ease;
+    }
+    .band-answer-sub,
+    .lens-strip-reason {
+      white-space: normal;
+      overflow-wrap: anywhere;
+      line-height: 1.35;
+    }
     body {
       background-color: #090d14;
       color: #f0f4f8;
@@ -65,10 +77,19 @@
           <span class="hidden 2xl:inline text-xs text-slate-400">
             • <strong class="text-slate-300">Audience:</strong> On-call, IC, Service Owner • <strong class="text-slate-300">Question:</strong> Are 99.5% Good-Minute SLOs met, are P99 tails diverging from P50, and which PID/socket is responsible?
           </span>
+          <a id="return-to-fleet-link" href="#" class="hidden px-2.5 py-0.5 rounded-lg text-xs font-mono font-bold bg-indigo-500/20 hover:bg-indigo-500/30 text-indigo-300 border border-indigo-400/50 transition">
+            ← Return to pmfleet Cohort
+          </a>
+          <span id="target-host-banner" class="hidden px-2.5 py-0.5 rounded-lg text-xs font-mono font-bold bg-amber-500/15 text-amber-300 border border-amber-500/40"></span>
         </div>
 
         <!-- Clocks, Dropdowns, Glossary & App Switcher -->
         <div class="flex flex-wrap items-center gap-2 text-xs font-mono">
+          <nav class="flex items-center gap-1" aria-label="pmhost views">
+            <a id="nav-pill" data-preserve-query="true" href="/" class="px-2.5 py-1 rounded-lg font-bold bg-slate-800 hover:bg-slate-700 text-sky-300 border border-sky-500/30 transition shadow">← App 1: Pill (/)</a>
+            <a id="nav-slo" data-preserve-query="true" href="/slo" class="px-2.5 py-1 rounded-lg font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-400 transition">App 2: 9-Band SLO (/slo)</a>
+          </nav>
+
           <div class="flex items-center gap-2 bg-slate-900/90 border border-slate-800 rounded-lg px-2.5 py-1">
             <span class="text-slate-400">LOCAL:</span><span id="hdr-local-time" class="text-slate-100 font-bold">--:--:--</span>
             <span class="text-slate-600">|</span>
@@ -83,7 +104,9 @@
             <select id="select-window" onchange="onWindowChange(this.value)" class="bg-transparent text-sky-300 font-bold focus:outline-none cursor-pointer">
               <option value="30" class="bg-slate-900">Last 30s</option>
               <option value="60" selected class="bg-slate-900">Last 1m (60s)</option>
+              <option value="120" class="bg-slate-900">Last 2m</option>
               <option value="300" class="bg-slate-900">Last 5m</option>
+              <option value="600" class="bg-slate-900">Last 10m</option>
               <option value="900" class="bg-slate-900">Last 15m</option>
               <option value="1800" class="bg-slate-900">Last 30m</option>
               <option value="3600" class="bg-slate-900">Last 1h</option>
@@ -94,21 +117,17 @@
             <span class="text-slate-400">Rate:</span>
             <select id="select-refresh" onchange="onRefreshChange(this.value)" class="bg-transparent text-emerald-300 font-bold focus:outline-none cursor-pointer">
               <option value="500" class="bg-slate-900">0.5s (Fast)</option>
-              <option value="1000" selected class="bg-slate-900">1s (Live)</option>
-              <option value="2000" class="bg-slate-900">2s</option>
+              <option value="1000" class="bg-slate-900">1s (Live)</option>
+              <option value="2000" selected class="bg-slate-900">2s</option>
               <option value="5000" class="bg-slate-900">5s</option>
               <option value="10000" class="bg-slate-900">10s</option>
               <option value="0" class="bg-slate-900">Paused</option>
             </select>
           </label>
 
-          <button onclick="document.getElementById('glossary-drawer').open = !document.getElementById('glossary-drawer').open" class="px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-700 text-sky-400 hover:bg-slate-800">
+          <button id="btn-glossary" onclick="document.getElementById('glossary-drawer').open = !document.getElementById('glossary-drawer').open" class="px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-700 text-sky-400 hover:bg-slate-800">
             📖 Glossary ▾
           </button>
-
-          <a href="/" class="px-2.5 py-1 rounded-lg font-bold bg-slate-800 hover:bg-slate-700 text-sky-300 border border-sky-500/30 transition shadow">
-            ← App 1: Pill (/)
-          </a>
         </div>
       </div>
 
@@ -380,7 +399,7 @@
         <span id="insp-pmid" class="font-mono text-purple-300 bg-purple-500/15 border border-purple-500/30 px-1.5 py-0.5 rounded">90.6.6</span>
         <span id="insp-meta" class="font-mono text-emerald-300 bg-emerald-500/10 border border-emerald-500/30 px-1.5 py-0.5 rounded">FLOAT • PM_SEM_INSTANT • % stall</span>
       </div>
-      <div id="insp-help" class="text-slate-300 truncate max-w-3xl">
+      <div id="insp-help" class="text-slate-300 whitespace-normal break-words max-w-4xl">
         Hover over any time-series graph, SLI row, or attribution table to inspect its canonical PCP metric metadata and -T help text.
       </div>
     </div>
@@ -388,8 +407,13 @@
 
   <script>
     let activeSource = "live";
+    let canonicalSource = "auto";
     let selectedWindowSec = 60;
-    let selectedRefreshMs = 1000;
+    let selectedRefreshMs = 2000;
+    let targetHostParam = "";
+    let focusParam = "";
+    let fromFleetUrl = "";
+    let focusApplied = false;
     let pollTimerId = null;
     let autoCollapseHealthy = true;
     let manualExpanded = { memory: false, cpu: false, storage: false, network: false };
@@ -440,40 +464,82 @@
       staticOsTextApplied = true;
     }
 
-    // Parse URL query parameters for Alarm-to-Dashboard Deep-Link Contract (Finding 1.5 / I1)
-    (function initFromUrlParams() {
+    function currentHostUiState() {
+      return {
+        window: String(selectedWindowSec),
+        refresh: String(selectedRefreshMs),
+        source: canonicalSource || "auto",
+        host: targetHostParam || "",
+        focus: focusParam || "",
+        from_fleet: fromFleetUrl || ""
+      };
+    }
+
+    function renderTargetAndReturnBadges() {
+      const retEl = document.getElementById("return-to-fleet-link");
+      if (retEl) {
+        const safeRet = validateReturnUrl(fromFleetUrl);
+        if (safeRet) {
+          retEl.href = safeRet;
+          retEl.classList.remove("hidden");
+        } else {
+          retEl.classList.add("hidden");
+        }
+      }
+      const bannerEl = document.getElementById("target-host-banner");
+      if (bannerEl) {
+        if (targetHostParam) {
+          bannerEl.textContent = `Viewing Target Host: ${targetHostParam} · Source: ${canonicalSource}`;
+          bannerEl.classList.remove("hidden");
+        } else {
+          bannerEl.classList.add("hidden");
+        }
+      }
+    }
+
+    // Parse URL query parameters for Alarm-to-Dashboard & pmfleet Deep-Link Contract (PF-01, PF-02)
+    function initFromUrlParams() {
+      const st = readHostUrlState();
+      selectedWindowSec = parseInt(st.window, 10) || 60;
+      selectedRefreshMs = parseInt(st.refresh, 10);
+      if (Number.isNaN(selectedRefreshMs)) selectedRefreshMs = 2000;
+      canonicalSource = st.source || "auto";
+      activeSource = PMHostUX.sourceToPresetKey(canonicalSource);
+      targetHostParam = st.host || "";
+      focusParam = st.focus || "";
+      fromFleetUrl = st.from_fleet || "";
+
       const params = new URLSearchParams(window.location.search);
-      if (params.has("window")) {
-        const w = parseInt(params.get("window"), 10);
-        if ([30, 60, 300, 900, 1800, 3600].includes(w)) selectedWindowSec = w;
-      }
-      if (params.has("refresh")) {
-        const r = parseInt(params.get("refresh"), 10);
-        if ([0, 500, 1000, 2000, 5000, 10000].includes(r)) selectedRefreshMs = r;
-      }
-      if (params.has("mode")) {
-        const m = params.get("mode");
-        if (["live", "io_stall", "mem_thrash", "dpc_storm", "stale_unknown"].includes(m)) activeSource = m;
-      }
       if (params.get("expand") === "all") {
         autoCollapseHealthy = false;
         manualExpanded = { memory: true, cpu: true, storage: true, network: true };
       }
-      window.addEventListener("DOMContentLoaded", () => {
-        const wSel = document.getElementById("select-window");
-        const rSel = document.getElementById("select-refresh");
-        if (wSel) wSel.value = String(selectedWindowSec);
-        if (rSel) rSel.value = String(selectedRefreshMs);
-        const btn = document.getElementById("btn-autocollapse");
-        if (btn) {
-          btn.textContent = `Auto-Collapse Healthy Rows: ${autoCollapseHealthy ? "ON" : "OFF"}`;
-        }
-      });
-    })();
+      if (focusParam === "memory" || focusParam === "mem") manualExpanded.memory = true;
+      else if (focusParam === "cpu" || focusParam === "compute") manualExpanded.cpu = true;
+      else if (focusParam === "storage" || focusParam === "disk" || focusParam === "io") manualExpanded.storage = true;
+      else if (focusParam === "network" || focusParam === "net") manualExpanded.network = true;
+
+      const wSel = document.getElementById("select-window");
+      const rSel = document.getElementById("select-refresh");
+      if (wSel) wSel.value = String(selectedWindowSec);
+      if (rSel) rSel.value = String(selectedRefreshMs);
+      const winMeta = WINDOW_LABELS[selectedWindowSec] || WINDOW_LABELS[60];
+      const hdrWin = document.getElementById("hdr-window-label");
+      if (hdrWin) hdrWin.textContent = winMeta.title;
+      const btn = document.getElementById("btn-autocollapse");
+      if (btn) {
+        btn.textContent = `Auto-Collapse Healthy Rows: ${autoCollapseHealthy ? "ON" : "OFF"}`;
+      }
+      renderTargetAndReturnBadges();
+      syncHostStateToUrl(currentHostUiState());
+    }
 
     function copyDeepLink(anchor = "band-4") {
-      const url = `${window.location.origin}/slo?window=${selectedWindowSec}&refresh=${selectedRefreshMs}&mode=${activeSource}#${anchor}`;
-      window.history.replaceState(null, "", `/slo?window=${selectedWindowSec}&refresh=${selectedRefreshMs}&mode=${activeSource}#${anchor}`);
+      syncHostStateToUrl(currentHostUiState());
+      const qs = window.location.search;
+      const rel = `/slo${qs}#${anchor}`;
+      const url = `${window.location.origin}${rel}`;
+      window.history.replaceState(null, "", rel);
       if (navigator.clipboard && navigator.clipboard.writeText) {
         navigator.clipboard.writeText(url).catch(() => {});
       }
@@ -559,7 +625,9 @@
     const WINDOW_LABELS = {
       30: { title: "Last 30s", left: "-30s", mid: "-15s" },
       60: { title: "Last 1m (60s)", left: "-1m", mid: "-30s" },
+      120: { title: "Last 2m", left: "-2m", mid: "-1m" },
       300: { title: "Last 5m", left: "-5m", mid: "-2.5m" },
+      600: { title: "Last 10m", left: "-10m", mid: "-5m" },
       900: { title: "Last 15m", left: "-15m", mid: "-7.5m" },
       1800: { title: "Last 30m", left: "-30m", mid: "-15m" },
       3600: { title: "Last 1h", left: "-1h", mid: "-30m" }
@@ -712,12 +780,15 @@
       selectedWindowSec = parseInt(val, 10) || 60;
       const meta = WINDOW_LABELS[selectedWindowSec] || WINDOW_LABELS[60];
       document.getElementById("hdr-window-label").textContent = meta.title;
+      syncHostStateToUrl(currentHostUiState());
       if (window._lastRenderedData) renderAll(window._lastRenderedData);
       fetchAndRender();
     }
 
     function onRefreshChange(val) {
       selectedRefreshMs = parseInt(val, 10);
+      if (Number.isNaN(selectedRefreshMs)) selectedRefreshMs = 2000;
+      syncHostStateToUrl(currentHostUiState());
       if (pollTimerId) {
         clearInterval(pollTimerId);
         pollTimerId = null;
@@ -731,7 +802,10 @@
     }
 
     function setSource(src) {
-      activeSource = src;
+      canonicalSource = PMHostUX.presetKeyToSource(src);
+      activeSource = PMHostUX.sourceToPresetKey(canonicalSource);
+      renderTargetAndReturnBadges();
+      syncHostStateToUrl(currentHostUiState());
       renderSourceButtons();
       fetchAndRender();
     }
@@ -1230,7 +1304,7 @@
             <span class="text-[10px] font-mono font-bold px-1.5 py-0.5 rounded bg-black/30">${t.v.badge}</span>
           </div>
           <div class="flex items-center justify-between gap-1">
-            <span class="text-xs font-mono font-bold truncate">${t.sub}</span>
+            <span class="text-xs font-mono font-bold band-answer-sub">${t.sub}</span>
             ${buildMiniSparklineSVG(t.spark, t.col, 64, 16)}
           </div>
           <div class="flex items-center justify-between text-[9px] font-mono opacity-80 border-t border-current/20 pt-1">
@@ -1767,7 +1841,7 @@
           <tbody class="divide-y divide-slate-800/50">
             ${(d.processes.top_cpu || []).slice(0, 5).map(p => `
               <tr>
-                <td class="py-1 font-bold text-slate-200 truncate max-w-[130px]">${p.name}</td>
+                <td class="py-1 font-bold text-slate-200 whitespace-normal break-words">${p.name}</td>
                 <td class="py-1 text-slate-400">${p.pid}</td>
                 <td class="py-1 text-right text-amber-300">${p.page_faults || 0}</td>
                 <td class="py-1 text-right font-bold text-sky-300">${p.cpu_pct.toFixed(1)}%</td>
@@ -1794,7 +1868,7 @@
           <tbody class="divide-y divide-slate-800/50">
             ${(d.processes.top_mem || []).slice(0, 5).map(p => `
               <tr>
-                <td class="py-1 font-bold text-slate-200 truncate max-w-[130px]">${p.name}</td>
+                <td class="py-1 font-bold text-slate-200 whitespace-normal break-words">${p.name}</td>
                 <td class="py-1 text-slate-400">${p.pid}</td>
                 <td class="py-1 text-right text-purple-300">${(p.private_mb || p.rss_mb).toFixed(1)}</td>
                 <td class="py-1 text-right font-bold text-emerald-300">${p.rss_mb.toFixed(1)}</td>
@@ -1821,8 +1895,8 @@
           <tbody class="divide-y divide-slate-800/50">
             ${(d.network.sockets || []).slice(0, 5).map(s => `
               <tr>
-                <td class="py-1 font-bold text-slate-200 truncate max-w-[120px]">${s.process} (${s.pid})</td>
-                <td class="py-1 text-slate-400 truncate max-w-[125px]">${s.remote}</td>
+                <td class="py-1 font-bold text-slate-200 whitespace-normal break-words">${s.process} (${s.pid})</td>
+                <td class="py-1 text-slate-400 whitespace-normal break-words">${s.remote}</td>
                 <td class="py-1 text-right text-sky-300">${s.rtt_ms == null ? "n/a" : `${s.rtt_ms.toFixed(1)}ms`}</td>
                 <td class="py-1 text-right font-bold ${s.state === 'ESTAB' ? 'text-emerald-300' : 'text-amber-300'}">${s.state}</td>
               </tr>
@@ -1894,9 +1968,9 @@
         const cls = r.fired ? (r.severity === "CRIT" ? "verdict-crit" : "verdict-warn") : "panel-card border-slate-800 text-slate-300";
         return `
           <div class="p-2.5 rounded-xl border ${cls} flex items-center justify-between gap-2 text-xs font-mono" data-metric="${r.metric}" onmouseenter="inspectMetric(this.dataset.metric)">
-            <div class="truncate">
+            <div class="min-w-0 whitespace-normal break-words">
               <div class="font-bold text-slate-100">${r.id} • ${r.name}</div>
-              <div class="text-[10px] text-slate-400 truncate">${r.expr}</div>
+              <div class="text-[10px] text-slate-400 whitespace-normal break-words">${r.expr}</div>
             </div>
             <div class="text-right shrink-0">
               <div class="text-[10px] font-bold px-1.5 py-0.5 rounded inline-block ${r.fired ? 'bg-black/30' : (unmeasured ? 'bg-slate-700/50 text-slate-300' : 'bg-emerald-500/15 text-emerald-300')}">${r.fired ? r.severity : (unmeasured ? 'NOT JUDGED' : 'OK')}</div>
@@ -1981,6 +2055,10 @@
         const preset = SIM_PRESETS[activeSource] || SIM_PRESETS.live;
         const d = preset.override(raw);
         renderAll(d);
+        if (focusParam && !focusApplied) {
+          focusApplied = true;
+          PMHostUX.applyFocusHighlight(focusParam);
+        }
       } catch (err) {
         fetchFailed = true;
         if (window._lastRenderedData && (Date.now() - lastFetchOkMs > 30000)) {
@@ -1990,9 +2068,12 @@
       }
     }
 
+    initFromUrlParams();
     renderSourceButtons();
     fetchAndRender();
-    pollTimerId = setInterval(fetchAndRender, selectedRefreshMs);
+    if (selectedRefreshMs > 0) {
+      pollTimerId = setInterval(fetchAndRender, selectedRefreshMs);
+    }
   </script>
 </body>
 </html>

@@ -98,7 +98,7 @@
         "content": "### Linux Host & Per-Socket Health Dashboard (`pmdalinux` Domain 60 + `pmdaproc` + `pmdasockets` \u2022 4K 16:9 Widescreen Layout)\n**Audience:** On-call engineer, incident commander, platform/service owner \u00b7 **Question Answered:** *Are we meeting user expectations (`% of good minutes`), what is this host's verdict, which subsystem is hurting, and which process or TCP socket is causing it?* \u00b7 **Time Zone:** Local (`Australia/Melbourne` AEDT/AEST) + `UTC` \u00b7 **Native Resolution:** `10s` PCP / `1m` Incident View (`180` points over `3h`) \u00b7 **90d SLO Range:** `4h` step\n\n\ud83d\udcd6 **[Unified Severity Glossary (Critical \u00b7 Warning \u00b7 Watch \u00b7 OK \u00b7 Unknown)](https://github.com/mikegba/pmhost/blob/main/docs/SLO_AND_DASHBOARD_DESIGN.md#glossary-and-unified-severity-scale)** \u00b7 \ud83d\udcd8 **[SLI/SLO & Runbook Specification](https://github.com/mikegba/pmhost/blob/main/docs/SLO_AND_DASHBOARD_DESIGN.md)** \u00b7 \ud83d\udda5\ufe0f **[Live `pmhost` Micro-Widget & Flyout UI](http://127.0.0.1:8765/)**",
         "mode": "markdown"
       },
-      "title": "0. Header \u2014 Purpose, Audience, Time Zone & Navigation",
+      "title": "0. Header \u2014 What is this dashboard's purpose, audience, time zone & navigation?",
       "type": "text"
     },
     {
@@ -205,7 +205,7 @@
           "refId": "A"
         }
       ],
-      "title": "Coverage, Freshness & Per-Socket Mode (Reporting N of M)",
+      "title": "Is telemetry fresh, per-socket enabled, and reporting N of M hosts? (Coverage & Freshness)",
       "type": "stat"
     },
     {
@@ -649,7 +649,7 @@
           "refId": "B"
         }
       ],
-      "title": "1D. Per-SLI Compliance, Error Budget & Unknown Minute Share (Worst-First Table)",
+      "title": "1D. Which individual SLIs are breaching compliance, budget, or unknown share? (Worst-First Table)",
       "type": "table"
     },
     {
@@ -919,7 +919,7 @@
           "refId": "A"
         }
       ],
-      "title": "2B. Availability Lens: Telemetry & Rule Engine",
+      "title": "2B. Is the Availability Lens telemetry and rule engine healthy?",
       "type": "stat"
     },
     {
@@ -1054,7 +1054,7 @@
           "refId": "A"
         }
       ],
-      "title": "2C. Intent Lens: 6-Domain Coverage, Attribution & tcp_info",
+      "title": "2C. Is the Intent Lens covering all 6 domains, attribution & tcp_info?",
       "type": "stat"
     },
     {
@@ -4126,7 +4126,7 @@
               "refId": "C"
             }
           ],
-          "title": "8A. Context \u2014 Host CPU Utilization Breakdown (User, Kernel, Total %)",
+          "title": "8A. How is Host CPU time split across User, Kernel, and Total %? (Context)",
           "type": "timeseries"
         },
         {
@@ -4237,7 +4237,7 @@
               "refId": "C"
             }
           ],
-          "title": "8B. Context \u2014 Physical Memory Breakdown (Used, Page Cache, Available)",
+          "title": "8B. How is Physical Memory split across Used, Page Cache, and Available? (Context)",
           "type": "timeseries"
         },
         {
@@ -4339,7 +4339,7 @@
               "refId": "B"
             }
           ],
-          "title": "8C. Context \u2014 Physical Disk Read & Write Throughput (Bytes/sec)",
+          "title": "8C. What is the Physical Disk Read and Write Throughput (Bytes/sec)? (Context)",
           "type": "timeseries"
         },
         {
@@ -4441,7 +4441,7 @@
               "refId": "B"
             }
           ],
-          "title": "8D. Context \u2014 Network Interface RX/TX Throughput & Per-Socket Segment Rate",
+          "title": "8D. What is the Network Interface RX/TX Throughput & Per-Socket Segment Rate? (Context)",
           "type": "timeseries"
         }
       ],

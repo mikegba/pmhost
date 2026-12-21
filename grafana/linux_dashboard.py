@@ -92,7 +92,7 @@ PANEL_OVERRIDES: Dict[int, Dict[str, Any]] = {
         ],
     },
     2: {
-        "title": "Coverage, Freshness & Per-Socket Mode (Reporting N of M)",
+        "title": "Is telemetry fresh, per-socket enabled, and reporting N of M hosts? (Coverage & Freshness)",
         "desc": (
             "Subtitle: Telemetry freshness (<=30s), PSI availability, and whether per-socket tcp_info data (pmdasockets) is present | "
             "Bad direction: Stale (>30s) -> Grey Unknown; host-wide only -> Watch.\n"
@@ -181,7 +181,7 @@ PANEL_OVERRIDES: Dict[int, Dict[str, Any]] = {
         },
     },
     9: {
-        "title": "2C. Intent Lens: 6-Domain Coverage, Attribution & tcp_info",
+        "title": "2C. Is the Intent Lens covering all 6 domains, attribution & tcp_info?",
         "desc": (
             "Subtitle: Did the system deliver all 6 domains, attribute culprit processes/sockets in the same minute, and carry a measured RTT on established sockets? | Bad direction: Warning/Critical."
         ),
@@ -546,7 +546,7 @@ PANEL_OVERRIDES: Dict[int, Dict[str, Any]] = {
         },
     },
     39: {
-        "title": "8A. Context — Host CPU Utilization Breakdown (User, Kernel, Total %)",
+        "title": "8A. How is Host CPU time split across User, Kernel, and Total %? (Context)",
         "desc": (
             "Subtitle: Elastic CPU utilization (context only — high CPU with 0% CPU pressure is healthy work, not an incident) | Bad direction: context only.\n"
             "PCP Metrics: kernel.all.cpu.{user,nice,sys,intr} (millisecond counters)"
@@ -567,7 +567,7 @@ PANEL_OVERRIDES: Dict[int, Dict[str, Any]] = {
         },
     },
     40: {
-        "title": "8B. Context — Physical Memory Breakdown (Used, Page Cache, Available)",
+        "title": "8B. How is Physical Memory split across Used, Page Cache, and Available? (Context)",
         "desc": (
             "Subtitle: Elastic RAM allocation (used = MemTotal - MemAvailable, page cache, available) | Bad direction: context only.\n"
             "PCP Metrics: mem.physmem, mem.util.cached, mem.util.available"
