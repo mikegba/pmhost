@@ -79,10 +79,26 @@ Both web apps include a **2-way header switcher** (`#nav-pill` $\leftrightarrow$
 - **Canonical URL Query State & `pmfleet` Deep-Link Handshake:** Hydrates `#select-window` (`30`, `60`, `120`, `300`, `600`, `900`, `1800`, `3600`), `#select-refresh` (`0`, `500`, `1000`, `2000`, `5000`, `10000`), and simulation source (`auto`, `pcp`, `sim:healthy`, `sim:cpu_bound`, `sim:memory_pressure`, `sim:disk_bottleneck`, `sim:network_saturation`, `sim:gpu_saturation`, `sim:stale_unknown`) before the initial `/api/stats` poll; renders `#target-host-banner` when `?host=` is supplied, scrolls/highlights `FOCUS_TO_BAND_ID[focus]` on `/slo`, and renders a strictly validated `← Return to pmfleet Cohort` breadcrumb (`#return-to-fleet-link`, rejecting non-loopback hosts, embedded credentials, backslashes, or non-`8775` ports).
 - **App 1 (`/`) Parity & Native Desktop Pill (`pmhost/app.py`):** App 1 (`/`) includes the Six-Lens Holistic Verdict Strip (`#holistic-six-lens-strip`), `#src-stale_unknown` (`Sim: Stale (>30s UNKNOWN)`), `#poll-status-badge`, and `#glossary-drawer`; the native `tkinter.Canvas` pill (`pmhost/app.py`) renders a live `Holistic: <verdict>` badge (`tag="holistic_badge"`) and clickable `SLO ↗` launcher (`tag="open_slo_web"`) opening `http://127.0.0.1:8765/slo?window=300`.
 
-### 1. Launch the Dual-App Web Server (`/` and `/slo`) + JSON Telemetry API (`/api/stats`)
+### 1. Clean-Clone Installation (`v0.2.0`, Zero Runtime Dependencies)
+
+`pmhost` requires only **Python 3.12+** (zero third-party runtime dependencies). From a fresh clone:
+
+```powershell
+git clone https://github.com/mikegba/pmhost.git
+cd pmhost
+# Optional editable/wheel install providing console scripts `pmhost`, `pmhost-slo`, `pmhost-pill`:
+python -m pip install --no-build-isolation --no-deps .
+```
+
+Or run directly from the checkout without installing:
+
+### 2. Launch the Dual-App Web Server (`/` and `/slo`) + JSON Telemetry API (`/api/stats`)
 ```powershell
 python -m pmhost.web_server --port 8765
 ```
+- **28-Day `pmlogger` Archive Horizon (No VictoriaMetrics Required):** Pass `--archive-dir <path>` or set `PMHOST_PMLOGGER_DIR` to stream `pmrep -o csv` 28-day (`40,320`-minute) Good-Minute SLO compliance, `unknown_pct`, and `201.6m` error budget into `/api/stats` (`slo.horizon_28d`) and Band 1 (`1E`) of `/slo` (`[pmhost/pmlogger_archive.py:PmloggerHorizonReader]`).
+- **Live Outbound Edge Shipping to `pmfleet` (HMAC-SHA256 + TLS 1.2+/mTLS):** Pass `--pmfleet-url https://pmfleet.internal:8775 --pmfleet-hmac-secret <secret> --pmfleet-role sql-prod --pmfleet-az use1-az1 --pmfleet-ca-cert ca.crt --pmfleet-client-cert edge.crt --pmfleet-client-key edge.key` (`[pmhost/fleet_shipper.py:FleetEdgeShipper]`) to push signed Plane A/B/C heartbeats off-thread without blocking the 1.0s sampling loop.
+- **Real Local Plane C Posture & Flat-Schema Infra Metadata:** `[pmhost/posture_collector.py:HostPostureEvaluator]` inspects read-only OS update latency, CIS kernel/OS controls, Linux cgroup v2 `cpu.stat` throttling, and optional `PMHOST_INFRA_META_PATH` (`<= 16 KiB` flat JSON) without making outbound internet calls.
 - **App 1 (Menu-Bar Pill & Flyouts):** Open `http://127.0.0.1:8765/`
 - **App 2 (9-Band Good-Minute SLO & Impact Hierarchy):** Open `http://127.0.0.1:8765/slo`
 - **Fixed-Timer `1.0s` Sampler, Persistent SLO State & Offline Security:** `web_server` runs a steady `1.0 s` background sampling loop (`start_sampler(1.0)`) while `GET /api/stats` reads `view_snapshot(window_sec=...)` without triggering extra samples, persists and hydrates the rolling Good-Minute SLO history across restarts via `--state-file` (`%LOCALAPPDATA%\pmhost\slo_state.json` on Windows, `~/.local/state/pmhost/slo_state.json` on Linux, or `PMHOST_SLO_STATE_PATH`; whole minutes while stopped count as `unknown`), serves a bundled local stylesheet (`/static/tailwind.css`) with zero external CDN requests, and sends a strict `Content-Security-Policy` header on all HTML responses.
@@ -92,7 +108,7 @@ python -m pmhost.web_server --port 8765
   python -m pmhost.slo_app --port 8765
   ```
 
-### 2. Launch the Native Desktop Pill & Flyout App (`tkinter`)
+### 3. Launch the Native Desktop Pill & Flyout App (`tkinter`)
 ```powershell
 python -m pmhost.app
 ```

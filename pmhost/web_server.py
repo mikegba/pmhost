@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -17,6 +18,7 @@ from pathlib import Path
 from typing import Dict, FrozenSet, Iterable, Optional
 from urllib.parse import parse_qs, urlparse
 from .collector import create_collector
+from .fleet_shipper import FleetEdgeShipper, build_client_ssl_context
 from .slo_store import default_slo_state_path
 
 _COLLECTOR = create_collector(history_len=3600)
@@ -155,16 +157,65 @@ def main() -> None:
                         help="another Host name to serve (repeatable); loopback and --host are always allowed")
     parser.add_argument("--state-file", default=str(default_slo_state_path()), metavar="PATH",
                         help="persistent SLO minute state file path (or 'off' to disable)")
+    parser.add_argument("--archive-dir", default=os.environ.get("PMHOST_PMLOGGER_DIR"), metavar="DIR",
+                        help="Optional PCP pmlogger archive directory for 28-day Good-Minute SLO horizon")
+    parser.add_argument("--pmfleet-url", default=os.environ.get("PMHOST_PMFLEET_URL"),
+                        help="Optional pmfleet coordinator URL for outbound signed heartbeat shipping")
+    parser.add_argument("--pmfleet-hmac-secret", default=os.environ.get("PMHOST_PMFLEET_HMAC_SECRET"),
+                        help="Optional HMAC-SHA256 secret matching pmfleet --hmac-secret")
+    parser.add_argument("--pmfleet-host-id", default=os.environ.get("PMHOST_PMFLEET_HOST_ID"),
+                        help="Optional logical host_id override when shipping to pmfleet")
+    parser.add_argument("--pmfleet-role", default=os.environ.get("PMHOST_PMFLEET_ROLE", "workstation"),
+                        help="Cohort role tag when shipping to pmfleet (default: workstation)")
+    parser.add_argument("--pmfleet-az", default=os.environ.get("PMHOST_PMFLEET_AZ", "local-az1"),
+                        help="Availability zone tag when shipping to pmfleet (default: local-az1)")
+    parser.add_argument("--pmfleet-rack", default=os.environ.get("PMHOST_PMFLEET_RACK", "R01"),
+                        help="Rack tag when shipping to pmfleet (default: R01)")
+    parser.add_argument("--pmfleet-interval", type=float, default=5.0,
+                        help="Outbound pmfleet shipping interval in seconds (default: 5.0)")
+    parser.add_argument("--pmfleet-ca-cert", default=os.environ.get("PMHOST_PMFLEET_CA_CERT"),
+                        help="Optional CA certificate bundle for verifying pmfleet HTTPS server")
+    parser.add_argument("--pmfleet-client-cert", default=os.environ.get("PMHOST_PMFLEET_CLIENT_CERT"),
+                        help="Optional client TLS certificate for mTLS to pmfleet")
+    parser.add_argument("--pmfleet-client-key", default=os.environ.get("PMHOST_PMFLEET_CLIENT_KEY"),
+                        help="Optional client TLS private key for mTLS to pmfleet (POSIX mode <= 0600)")
     args = parser.parse_args()
     srv = ResilientThreadingHTTPServer((args.host, args.port), StatsHandler)
     srv.allowed_hosts = allowed_hosts(args.host, args.allow_host)
     _COLLECTOR.attach_slo_state_file(args.state_file)
+    if args.archive_dir:
+        _COLLECTOR.attach_archive_dir(args.archive_dir)
     _COLLECTOR.start_sampler(interval_s=1.0)
+    shipper: Optional[FleetEdgeShipper] = None
+    if args.pmfleet_url:
+        ssl_ctx = None
+        if args.pmfleet_url.lower().startswith("https://") or args.pmfleet_ca_cert or args.pmfleet_client_cert:
+            ssl_ctx = build_client_ssl_context(
+                ca_file=args.pmfleet_ca_cert,
+                cert_file=args.pmfleet_client_cert,
+                key_file=args.pmfleet_client_key,
+            )
+        shipper = FleetEdgeShipper(
+            lambda: _COLLECTOR.view_snapshot(window_sec=60),
+            pmfleet_url=args.pmfleet_url,
+            host_id=args.pmfleet_host_id,
+            role=args.pmfleet_role,
+            az=args.pmfleet_az,
+            rack=args.pmfleet_rack,
+            pmhost_url=f"http://{args.host}:{args.port}",
+            hmac_secret=args.pmfleet_hmac_secret,
+            interval_sec=args.pmfleet_interval,
+            ssl_context=ssl_ctx,
+        )
+        shipper.start()
+        print(f"pmhost outbound fleet shipper active -> {args.pmfleet_url} (every {args.pmfleet_interval}s)")
     print(f"pmhost App 1 (Menu-Bar Pill & Flyouts) listening on http://{args.host}:{args.port}/")
     print(f"pmhost App 2 (9-Band Good-Minute SLO Dashboard) listening on http://{args.host}:{args.port}/slo")
     try:
         srv.serve_forever()
     finally:
+        if shipper is not None:
+            shipper.stop()
         _COLLECTOR.stop_sampler()
         _COLLECTOR.save_slo_state()
 

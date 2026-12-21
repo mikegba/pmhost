@@ -691,6 +691,10 @@ class PmhostDesktopApp:
         self.root.mainloop()
 
 
-if __name__ == "__main__":
+def main() -> None:
     app = PmhostDesktopApp()
     app.run()
+
+
+if __name__ == "__main__":
+    main()
