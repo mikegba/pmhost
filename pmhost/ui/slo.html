@@ -221,6 +221,7 @@
             </table>
           </div>
         </details>
+        <div id="horizon-28d-strip" class="panel-card border border-slate-800 rounded-lg px-3 py-1.5 text-[11px] font-mono text-slate-300 flex flex-wrap items-center justify-between gap-2"></div>
       </section>
 
       <!-- BAND 2: VERDICT STRIP & CAUSE HYPOTHESIS (5 COLS) -->
@@ -1134,6 +1135,31 @@
       const slo = d.slo;
       const la = slo.lens_a;
       const lb = slo.lens_b;
+      const h28 = slo.horizon_28d || null;
+      const h28El = document.getElementById("horizon-28d-strip");
+      if (h28El) {
+        if (h28 && h28.source === "pmlogger_archive") {
+          const compStr = h28.compliance_pct == null ? "—" : `${Number(h28.compliance_pct).toFixed(2)}%`;
+          const burnStr = h28.burn_rate_28d == null ? "—" : `${Number(h28.burn_rate_28d).toFixed(2)}x`;
+          const compCls = h28.compliance_pct == null ? "text-slate-300" : (h28.compliance_pct >= 99.5 ? "text-emerald-300" : "text-rose-300");
+          h28El.innerHTML = `
+            <span class="font-bold text-slate-200">1E. 28d pmlogger Archive Horizon (40,320m)</span>
+            <span class="flex flex-wrap items-center gap-3 text-[10px]">
+              <span>Compliance: <strong class="${compCls}">${compStr}</strong></span>
+              <span>Budget Left: <strong class="text-sky-300">${Number(h28.budget_left_min).toFixed(1)}m / ${Number(h28.budget_total_min).toFixed(1)}m</strong></span>
+              <span>Unknown: <strong class="text-slate-300">${Number(h28.unknown_pct).toFixed(1)}%</strong></span>
+              <span>28d Burn: <strong class="text-amber-300">${burnStr}</strong></span>
+              <span class="text-slate-400">(${Number(h28.archive_count || 0)} archive(s))</span>
+            </span>
+          `;
+        } else {
+          const reasonTxt = h28 && h28.reason ? escapeHtml(String(h28.reason)) : "archive_dir_not_configured";
+          h28El.innerHTML = `
+            <span class="font-bold text-slate-300">1E. 28d pmlogger Archive Horizon</span>
+            <span class="text-[10px] text-slate-400">Unavailable (${reasonTxt}) • Pass <code class="text-sky-300">--archive-dir</code> or <code class="text-sky-300">PMHOST_PMLOGGER_DIR</code> • Live 24h window active</span>
+          `;
+        }
+      }
 
       document.getElementById("panel-1a").innerHTML = `
         <div class="flex items-center justify-between">

@@ -18,6 +18,7 @@ import html
 import json
 import os
 import platform
+import re
 import sys
 import time
 from pathlib import Path
@@ -51,6 +52,226 @@ def default_posture_feed_path() -> Path:
         base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
         return Path(base) / "pmhost" / "posture_feed.json"
     return Path.home() / ".local" / "state" / "pmhost" / "posture_feed.json"
+
+
+_HTML_TAG_RE = re.compile(r"<[^>]*>")
+_CTRL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+_INFRA_STRING_KEYS = frozenset({"vm_uuid", "esxi_host", "k8s_cluster"})
+_INFRA_FLOAT_KEYS = frozenset({"esxi_cpu_ready_pct", "k8s_cgroup_throttled_pct"})
+
+
+def _sanitize_flat_str(val: str, max_len: int = 96) -> str:
+    cleaned = _HTML_TAG_RE.sub("", val)
+    cleaned = _CTRL_CHAR_RE.sub("", cleaned).strip()
+    return cleaned[:max_len]
+
+
+def default_infra_meta_path() -> Optional[Path]:
+    """Resolve optional cross-layer infra metadata JSON path from PMHOST_INFRA_META_PATH."""
+    env_p = os.environ.get("PMHOST_INFRA_META_PATH", "").strip()
+    if not env_p or env_p.lower() in ("off", "none", "0", "false"):
+        return None
+    return Path(env_p)
+
+
+def load_infra_metadata(meta_path: Optional[Path] = None) -> Dict[str, object]:
+    """Safely load <= 16 KiB flat primitive JSON from PMHOST_INFRA_META_PATH.
+
+    Rejects nested dicts/lists, type-checks primitives, and strips HTML tags & control characters.
+    """
+    target = meta_path if meta_path is not None else default_infra_meta_path()
+    if target is None:
+        return {}
+    try:
+        with target.open("rb") as fh:
+            raw = fh.read(16385)
+        if len(raw) > 16384:
+            return {}
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict):
+            return {}
+    except (OSError, ValueError):
+        return {}
+
+    sanitized: Dict[str, object] = {}
+    for k, v in data.items():
+        if not isinstance(k, str):
+            continue
+        # Strictly reject nested containers anywhere in schema
+        if isinstance(v, (dict, list)):
+            continue
+        if k in _INFRA_STRING_KEYS and isinstance(v, str):
+            val = _sanitize_flat_str(v)
+            if val:
+                sanitized[k] = val
+        elif k in _INFRA_FLOAT_KEYS and isinstance(v, (int, float)) and not isinstance(v, bool):
+            fv = float(v)
+            if fv == fv and 0.0 <= fv <= 100.0:
+                sanitized[k] = round(fv, 2)
+    return sanitized
+
+
+def _collect_os_package_currency(os_name: str, now_ts: Optional[float] = None) -> Dict[str, object]:
+    """Bounded read-only local check estimating patch latency days & package state (zero shell calls)."""
+    now = time.time() if now_ts is None else float(now_ts)
+    latency_days: Optional[float] = None
+    source = "default_estimate"
+
+    if os_name == "windows" and sys.platform == "win32":
+        try:
+            import datetime
+            import winreg
+
+            key_path = r"SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\Results\Install"
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key_path, 0, winreg.KEY_READ) as k:
+                last_str, _ = winreg.QueryValueEx(k, "LastSuccessTime")
+            if isinstance(last_str, str) and last_str.strip():
+                dt = datetime.datetime.strptime(last_str.strip()[:19], "%Y-%m-%d %H:%M:%S")
+                dt_utc = dt.replace(tzinfo=datetime.timezone.utc)
+                age_days = max(0.0, (now - dt_utc.timestamp()) / 86400.0)
+                latency_days = round(min(365.0, age_days), 1)
+                source = "winreg:WindowsUpdate.Install"
+        except Exception:
+            pass
+    elif os_name == "linux" and sys.platform.startswith("linux"):
+        stamp_candidates = (
+            Path("/var/lib/apt/periodic/update-success-stamp"),
+            Path("/var/lib/dpkg/status"),
+            Path("/var/lib/rpm/rpmdb.sqlite"),
+            Path("/var/lib/rpm/Packages"),
+        )
+        newest_mtime: Optional[float] = None
+        newest_src = source
+        for cand in stamp_candidates:
+            try:
+                st = cand.stat()
+                if newest_mtime is None or st.st_mtime > newest_mtime:
+                    newest_mtime = st.st_mtime
+                    newest_src = f"stat:{cand}"
+            except OSError:
+                pass
+        if newest_mtime is not None:
+            age_days = max(0.0, (now - newest_mtime) / 86400.0)
+            latency_days = round(min(365.0, age_days), 1)
+            source = newest_src
+
+    return {
+        "patch_latency_days": latency_days,
+        "source": source,
+    }
+
+
+def _collect_cis_and_cgroup_controls(
+    os_name: str,
+    *,
+    proc_sys_root: Path = Path("/proc/sys"),
+    cgroup_cpu_stat: Path = Path("/sys/fs/cgroup/cpu.stat"),
+    prev_cgroup_state: Optional[Dict[str, int]] = None,
+) -> Dict[str, object]:
+    """Read-only CIS kernel/OS hardening checks and Linux cgroup v2 CPU throttling measurement."""
+    failed_controls: List[str] = []
+    controls_checked = 0
+    cgroup_throttled_pct: Optional[float] = None
+    cgroup_throttled_usec: Optional[int] = None
+
+    if os_name == "linux":
+        sysctls = (
+            (proc_sys_root / "kernel" / "randomize_va_space", "2", "CIS-1.5.1: kernel.randomize_va_space != 2"),
+            (proc_sys_root / "fs" / "protected_symlinks", "1", "CIS-1.5.4: fs.protected_symlinks != 1"),
+            (proc_sys_root / "net" / "ipv4" / "ip_forward", "0", "CIS-3.1.1: net.ipv4.ip_forward != 0"),
+        )
+        for p, expected, fail_msg in sysctls:
+            try:
+                val = p.read_text(encoding="utf-8").strip()
+                controls_checked += 1
+                if val != expected:
+                    failed_controls.append(fail_msg)
+            except OSError:
+                pass
+
+        try:
+            stat_txt = cgroup_cpu_stat.read_text(encoding="utf-8")
+            kv: Dict[str, int] = {}
+            for line in stat_txt.splitlines():
+                parts = line.split()
+                if len(parts) == 2 and parts[1].isdigit():
+                    kv[parts[0]] = int(parts[1])
+            nr_periods = kv.get("nr_periods", 0)
+            nr_throttled = kv.get("nr_throttled", 0)
+            if "throttled_usec" in kv:
+                cgroup_throttled_usec = kv["throttled_usec"]
+            if prev_cgroup_state is not None and "nr_periods" in prev_cgroup_state:
+                d_periods = nr_periods - prev_cgroup_state["nr_periods"]
+                d_throttled = nr_throttled - prev_cgroup_state["nr_throttled"]
+                if d_periods > 0 and d_throttled >= 0:
+                    cgroup_throttled_pct = round(min(100.0, 100.0 * d_throttled / d_periods), 2)
+                elif nr_periods > 0:
+                    cgroup_throttled_pct = round(min(100.0, 100.0 * nr_throttled / nr_periods), 2)
+            elif nr_periods > 0:
+                cgroup_throttled_pct = round(min(100.0, 100.0 * nr_throttled / nr_periods), 2)
+            if prev_cgroup_state is not None:
+                prev_cgroup_state["nr_periods"] = nr_periods
+                prev_cgroup_state["nr_throttled"] = nr_throttled
+        except OSError:
+            pass
+
+    elif os_name == "windows" and sys.platform == "win32":
+        try:
+            import winreg
+
+            # UAC EnableLUA == 1
+            try:
+                with winreg.OpenKey(
+                    winreg.HKEY_LOCAL_MACHINE,
+                    r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System",
+                    0,
+                    winreg.KEY_READ,
+                ) as k:
+                    val, _ = winreg.QueryValueEx(k, "EnableLUA")
+                    controls_checked += 1
+                    if int(val) != 1:
+                        failed_controls.append("CIS-WIN-UAC: EnableLUA != 1")
+            except OSError:
+                pass
+
+            # Windows Firewall PublicProfile EnableFirewall == 1
+            try:
+                with winreg.OpenKey(
+                    winreg.HKEY_LOCAL_MACHINE,
+                    r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\PublicProfile",
+                    0,
+                    winreg.KEY_READ,
+                ) as k:
+                    val, _ = winreg.QueryValueEx(k, "EnableFirewall")
+                    controls_checked += 1
+                    if int(val) != 1:
+                        failed_controls.append("CIS-WIN-FW-PUBLIC: Public firewall disabled")
+            except OSError:
+                pass
+
+            # Defender Real-Time Monitoring not explicitly disabled
+            try:
+                with winreg.OpenKey(
+                    winreg.HKEY_LOCAL_MACHINE,
+                    r"SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection",
+                    0,
+                    winreg.KEY_READ,
+                ) as k:
+                    val, _ = winreg.QueryValueEx(k, "DisableRealtimeMonitoring")
+                    controls_checked += 1
+                    if int(val) == 1:
+                        failed_controls.append("CIS-WIN-DEFENDER: Real-time protection disabled")
+            except OSError:
+                pass
+        except Exception:
+            pass
+
+    return {
+        "failed_controls": failed_controls[:10],
+        "controls_checked": controls_checked,
+        "cgroup_throttled_pct": cgroup_throttled_pct,
+        "cgroup_throttled_usec": cgroup_throttled_usec,
+    }
 
 
 def load_external_posture_feed(feed_path: Optional[Path] = None) -> Dict[str, object]:
@@ -179,8 +400,8 @@ def evaluate_patch_currency(
         deleted_libs = int(deleted_libs_override)
     kev_cves = list(kev_cves_override) if kev_cves_override is not None else []
 
-    # ASD Essential Eight SLA: 48h (2.0 days) for KEV/critical, 14 days for standard internet-facing
-    e8_kev_sla_met = (len(kev_cves) == 0) and (patch_latency_days <= 2.0 or not kev_cves)
+    # ASD Essential Eight SLA: any active unpatched KEV CVE fails SLA; standard patches must land <= 14 days
+    e8_kev_sla_met = len(kev_cves) == 0
     e8_standard_sla_met = patch_latency_days <= 14.0
 
     if kev_cves or patch_latency_days > 30.0:
@@ -376,11 +597,14 @@ class HostPostureEvaluator:
         self,
         ttl_sec: float = POSTURE_CACHE_TTL_S,
         feed_path: Optional[Path] = None,
+        infra_meta_path: Optional[Path] = None,
     ) -> None:
         self.ttl_sec = max(0.0, float(ttl_sec))
         self.feed_path = feed_path
+        self.infra_meta_path = infra_meta_path
         self._last_eval_mono: Optional[float] = None
         self._cached_base: Optional[Dict[str, object]] = None
+        self._prev_cgroup_state: Dict[str, int] = {}
 
     def evaluate(self, snap: Dict, force: bool = False) -> Dict[str, object]:
         now_mono = time.monotonic()
@@ -392,6 +616,14 @@ class HostPostureEvaluator:
             or (now_mono - self._last_eval_mono) >= self.ttl_sec
         ):
             ext = load_external_posture_feed(self.feed_path)
+            pkg_curr = _collect_os_package_currency(os_name)
+            cis_info = _collect_cis_and_cgroup_controls(
+                os_name, prev_cgroup_state=self._prev_cgroup_state
+            )
+            infra_meta = load_infra_metadata(self.infra_meta_path)
+            if cis_info.get("cgroup_throttled_pct") is not None and "k8s_cgroup_throttled_pct" not in infra_meta:
+                infra_meta["k8s_cgroup_throttled_pct"] = cis_info["cgroup_throttled_pct"]
+
             eos_override = ext.get("days_to_eos") if isinstance(ext.get("days_to_eos"), int) else None
             reboot_override = ext.get("pending_reboot") if isinstance(ext.get("pending_reboot"), bool) else None
             libs_override = ext.get("deleted_libs") if isinstance(ext.get("deleted_libs"), int) else None
@@ -401,17 +633,19 @@ class HostPostureEvaluator:
                 if isinstance(raw_kevs, list)
                 else None
             )
-            lat_days = (
-                float(ext["patch_latency_days"])
-                if isinstance(ext.get("patch_latency_days"), (int, float))
-                else 1.5
-            )
+            if isinstance(ext.get("patch_latency_days"), (int, float)):
+                lat_days = float(ext["patch_latency_days"])
+            elif isinstance(pkg_curr.get("patch_latency_days"), (int, float)):
+                lat_days = float(pkg_curr["patch_latency_days"])
+            else:
+                lat_days = 1.5
             raw_ctrls = ext.get("failed_controls")
             ext_controls = (
                 [html.escape(str(c)[:64], quote=True) for c in raw_ctrls[:10] if isinstance(c, str)]
                 if isinstance(raw_ctrls, list)
                 else []
             )
+            cis_controls = list(cis_info.get("failed_controls") or [])  # type: ignore[arg-type]
             self._cached_base = {
                 "software": evaluate_software_currency(os_name, days_to_eos_override=eos_override),
                 "patch": evaluate_patch_currency(
@@ -421,7 +655,8 @@ class HostPostureEvaluator:
                     kev_cves_override=kev_override,
                     patch_latency_days=lat_days,
                 ),
-                "ext_failed_controls": ext_controls,
+                "ext_failed_controls": (cis_controls + ext_controls)[:10],
+                "infra": infra_meta,
             }
             self._last_eval_mono = now_mono
 
@@ -445,7 +680,7 @@ class HostPostureEvaluator:
             "observability": str(obs_info["state"]),
         }
 
-        envelope = {
+        envelope: Dict[str, object] = {
             "schema": "pmhost.plane_c.v1",
             "lenses": lenses,
             "software": sw_info,
@@ -454,6 +689,9 @@ class HostPostureEvaluator:
             "security": sec_info,
             "observability": obs_info,
         }
+        infra_blk = self._cached_base.get("infra")
+        if isinstance(infra_blk, dict) and infra_blk:
+            envelope["infra"] = dict(infra_blk)
         raw_bytes = len(json.dumps(envelope).encode("utf-8"))
         envelope["envelope_bytes"] = raw_bytes
         return envelope

@@ -31,6 +31,7 @@ from .pcp_catalog import (
     vocabulary_for_os,
 )
 from .posture_collector import HostPostureEvaluator
+from .pmlogger_archive import PmloggerHorizonReader
 from .slo_store import (
     SloStoreError,
     default_slo_state_path,
@@ -102,6 +103,7 @@ class HostTelemetryCollector:
         # only the bridge's stop method, never the collector).
         self._bridge_finalizer = weakref.finalize(self, self.pcp_bridge.stop)
         self.posture_evaluator = HostPostureEvaluator()
+        self.pmlogger_reader = PmloggerHorizonReader()
 
         self._prev_cpu: Optional[List[Tuple[int, int, int, int, int]]] = None
         self._prev_net_time: float = 0.0
@@ -963,6 +965,7 @@ class HostTelemetryCollector:
                 **base_slo,
                 "burn_fast_history": sw(self.slo_burn_fast_history, w_sec),
                 "burn_slow_history": sw(self.slo_burn_slow_history, w_sec),
+                "horizon_28d": self.pmlogger_reader.get_horizon_28d(),
                 "lens_a": {
                     **base_slo["lens_a"],
                     "compliance_history": sw(self.slo_comp_a_history, w_sec, rollup="min"),
@@ -984,6 +987,10 @@ class HostTelemetryCollector:
                     stale=True,
                 )
             return out
+
+    def attach_archive_dir(self, archive_dir: Optional[Union[str, os.PathLike]]) -> None:
+        """Configure a PCP pmlogger archive directory for the 28-day Good-Minute SLO horizon."""
+        self.pmlogger_reader.set_archive_dir(archive_dir)
 
     def sample(self, window_sec: int = 60) -> Dict:
         with self._lock:

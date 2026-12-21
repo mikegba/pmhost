@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pmhost"
+version = "0.2.0"
+description = "Glanceable single-host Good-Minute SLO, PSI, per-socket telemetry, 28-day pmlogger horizon, and Six-Lens posture collector"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "playwright>=1.45"]
+
+[project.scripts]
+pmhost = "pmhost.web_server:main"
+pmhost-slo = "pmhost.slo_app:main"
+pmhost-pill = "pmhost.app:main"
+
+[tool.setuptools.packages.find]
+include = ["pmhost*"]
+
+[tool.setuptools.package-data]
+pmhost = ["ui/*.html", "ui/*.css", "ui/*.js"]
