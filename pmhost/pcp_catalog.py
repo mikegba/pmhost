@@ -1422,6 +1422,10 @@ def evaluate_sli_sample(snapshot: Dict) -> List[Dict]:
     ]
     if _is_linux(snapshot):
         _apply_linux_sli_semantics(raw_slis, snapshot)
+    if str((snapshot.get("platform") or {}).get("telemetry_source") or "") == "pmcd_unreachable":
+        for s in raw_slis:
+            s["good"] = None
+            s["detail"] = "UNKNOWN — target pmcd unreachable"
     for s in raw_slis:
         # Filled by the collector from this SLI's good/bad minute history; a single sample
         # carries no compliance of its own.

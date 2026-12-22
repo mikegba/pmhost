@@ -121,7 +121,8 @@ class StatsHandler(BaseHTTPRequestHandler):
                     window_sec = int(qs.get("window", ["60"])[0])
                 except (ValueError, IndexError):
                     window_sec = 60
-                snap = _COLLECTOR.view_snapshot(window_sec=window_sec)
+                coll = getattr(self.server, "collector", _COLLECTOR)
+                snap = coll.view_snapshot(window_sec=window_sec)
                 payload = json.dumps(snap).encode("utf-8")
                 self._safe_write(200, "application/json", payload)
             elif clean_path in ("/", "/index.html", "/pill"):
@@ -159,6 +160,15 @@ def main() -> None:
                         help="persistent SLO minute state file path (or 'off' to disable)")
     parser.add_argument("--archive-dir", default=os.environ.get("PMHOST_PMLOGGER_DIR"), metavar="DIR",
                         help="Optional PCP pmlogger archive directory for 28-day Good-Minute SLO horizon")
+    parser.add_argument("-H", "--pmcd-host", default=os.environ.get("PMHOST_PMCD_HOST", "127.0.0.1:44321"),
+                        help="Target local or remote pmcd host[:port] (default: 127.0.0.1:44321)")
+    parser.add_argument("--pmproxy-url", default=os.environ.get("PMHOST_PMPROXY", "http://127.0.0.1:44322"),
+                        help="pmproxy HTTP/HTTPS PMAPI base URL (default: http://127.0.0.1:44322)")
+    parser.add_argument("--strict-pmcd", action="store_true",
+                        default=os.environ.get("PMHOST_STRICT_PMCD", "").lower() in ("1", "true", "yes"),
+                        help="Disable localhost OS collector fallback when pmcd/pmproxy is unreachable")
+    parser.add_argument("--no-pmcd", action="store_true",
+                        help="Bypass pmcd PMAPI acquisition and use the native local OS collector directly")
     parser.add_argument("--pmfleet-url", default=os.environ.get("PMHOST_PMFLEET_URL"),
                         help="Optional pmfleet coordinator URL for outbound signed heartbeat shipping")
     parser.add_argument("--pmfleet-hmac-secret", default=os.environ.get("PMHOST_PMFLEET_HMAC_SECRET"),
@@ -180,12 +190,27 @@ def main() -> None:
     parser.add_argument("--pmfleet-client-key", default=os.environ.get("PMHOST_PMFLEET_CLIENT_KEY"),
                         help="Optional client TLS private key for mTLS to pmfleet (POSIX mode <= 0600)")
     args = parser.parse_args()
+    if args.no_pmcd:
+        collector = _COLLECTOR
+    else:
+        from .pmcd_client import is_localhost_hostspec
+        from .pmcd_collector import PmcdHostTelemetryCollector
+
+        fallback = _COLLECTOR if (is_localhost_hostspec(args.pmcd_host) and not args.strict_pmcd) else None
+        collector = PmcdHostTelemetryCollector(
+            pmcd_host=args.pmcd_host,
+            pmproxy_url=args.pmproxy_url,
+            strict_pmcd=args.strict_pmcd,
+            fallback_collector=fallback,
+            history_len=3600,
+        )
     srv = ResilientThreadingHTTPServer((args.host, args.port), StatsHandler)
     srv.allowed_hosts = allowed_hosts(args.host, args.allow_host)
-    _COLLECTOR.attach_slo_state_file(args.state_file)
+    srv.collector = collector
+    collector.attach_slo_state_file(args.state_file)
     if args.archive_dir:
-        _COLLECTOR.attach_archive_dir(args.archive_dir)
-    _COLLECTOR.start_sampler(interval_s=1.0)
+        collector.attach_archive_dir(args.archive_dir)
+    collector.start_sampler(interval_s=1.0)
     shipper: Optional[FleetEdgeShipper] = None
     if args.pmfleet_url:
         ssl_ctx = None
@@ -196,7 +221,7 @@ def main() -> None:
                 key_file=args.pmfleet_client_key,
             )
         shipper = FleetEdgeShipper(
-            lambda: _COLLECTOR.view_snapshot(window_sec=60),
+            lambda: collector.view_snapshot(window_sec=60),
             pmfleet_url=args.pmfleet_url,
             host_id=args.pmfleet_host_id,
             role=args.pmfleet_role,
@@ -209,6 +234,8 @@ def main() -> None:
         )
         shipper.start()
         print(f"pmhost outbound fleet shipper active -> {args.pmfleet_url} (every {args.pmfleet_interval}s)")
+    src_mode = collector.platform_info().get("telemetry_source", "local")
+    print(f"pmhost telemetry source: {src_mode} (target pmcd={args.pmcd_host} via {args.pmproxy_url})")
     print(f"pmhost App 1 (Menu-Bar Pill & Flyouts) listening on http://{args.host}:{args.port}/")
     print(f"pmhost App 2 (9-Band Good-Minute SLO Dashboard) listening on http://{args.host}:{args.port}/slo")
     try:
@@ -216,8 +243,10 @@ def main() -> None:
     finally:
         if shipper is not None:
             shipper.stop()
-        _COLLECTOR.stop_sampler()
-        _COLLECTOR.save_slo_state()
+        collector.stop_sampler()
+        collector.save_slo_state()
+        if collector is not _COLLECTOR:
+            collector.close()
 
 
 if __name__ == "__main__":
