@@ -492,6 +492,10 @@ class HostTelemetryCollector:
                 out.append(max(bucket))
         return out
 
+    def _target_hostname(self) -> str:
+        """Hostname of the monitored target (overridden by remote pmcd collectors)."""
+        return socket.gethostname()
+
     def _query_cpu(self) -> Dict:
         """Per-core and host CPU shares for this sample (see the snapshot schema).
 
@@ -638,74 +642,101 @@ class HostTelemetryCollector:
 
         max_vol_pct = max((v["pct"] for v in disk["volumes"]), default=None)
 
-        self.cpu_history.append(cpu["total_pct"])
-        self.cpu_p50_history.append(cpu["core_p50_pct"])
-        self.cpu_p99_history.append(cpu["core_p99_pct"])
-        self.cpu_user_history.append(cpu["user_pct"])
-        self.cpu_sys_history.append(cpu["sys_pct"])
-        self.cpu_dpc_history.append(cpu["dpc_pct"])
-        self.cpu_intr_history.append(cpu["intr_pct"])
-        self.dpc_intr_history.append(round(cpu["dpc_pct"] + cpu["intr_pct"], 2))
-        self.dpc_p50_history.append(cpu["dpc_p50_pct"])
-        self.dpc_p99_history.append(cpu["dpc_p99_pct"])
-        self.load_1m_history.append(self.load_1m)
-        self.load_5m_history.append(self.load_5m)
-        self.load_15m_history.append(self.load_15m)
+        is_unreachable = str(self.platform_info().get("telemetry_source") or "") == "pmcd_unreachable"
+        if is_unreachable:
+            for seq in (
+                self.cpu_history, self.cpu_p50_history, self.cpu_p99_history,
+                self.cpu_user_history, self.cpu_sys_history, self.cpu_dpc_history,
+                self.cpu_intr_history, self.dpc_intr_history, self.dpc_p50_history,
+                self.dpc_p99_history, self.load_1m_history, self.load_5m_history,
+                self.load_15m_history, self.mem_history, self.commit_pct_history,
+                self.mem_avail_gb_history, self.mem_cache_gb_history,
+                self.mem_nonpaged_mb_history, self.mem_paged_mb_history,
+                self.handles_pct_history, self.disk_r_history, self.disk_w_history,
+                self.disk_r_await_history, self.disk_r_p50_history, self.disk_r_p99_history,
+                self.disk_w_await_history, self.disk_w_p50_history, self.disk_w_p99_history,
+                self.disk_active_pct_history, self.filesys_max_pct_history,
+                self.net_rx_history, self.net_tx_history, self.net_rtt_p50_history,
+                self.net_rtt_p95_history, self.net_rtt_p99_history,
+                self.net_sendq_p50_history, self.net_sendq_p99_history,
+                self.net_sendq_history, self.net_retrans_history,
+                self.net_retrans_pct_history, self.net_estab_history,
+                self.net_close_wait_history, self.net_time_wait_history,
+                self.psi_mem_some_history, self.psi_mem_full_history,
+                self.psi_cpu_some_history, self.psi_irq_full_history,
+                self.psi_io_some_history, self.psi_io_full_history,
+                self.psi_max_history,
+            ):
+                seq.append(None)
+        else:
+            self.cpu_history.append(cpu["total_pct"])
+            self.cpu_p50_history.append(cpu["core_p50_pct"])
+            self.cpu_p99_history.append(cpu["core_p99_pct"])
+            self.cpu_user_history.append(cpu["user_pct"])
+            self.cpu_sys_history.append(cpu["sys_pct"])
+            self.cpu_dpc_history.append(cpu["dpc_pct"])
+            self.cpu_intr_history.append(cpu["intr_pct"])
+            self.dpc_intr_history.append(round(cpu["dpc_pct"] + cpu["intr_pct"], 2))
+            self.dpc_p50_history.append(cpu["dpc_p50_pct"])
+            self.dpc_p99_history.append(cpu["dpc_p99_pct"])
+            self.load_1m_history.append(self.load_1m)
+            self.load_5m_history.append(self.load_5m)
+            self.load_15m_history.append(self.load_15m)
 
-        self.mem_history.append(mem["used_pct"])
-        self.commit_pct_history.append(mem["commit_pct"])
-        self.mem_avail_gb_history.append(mem["avail_gb"])
-        self.mem_cache_gb_history.append(mem["cache_gb"])
-        self.mem_nonpaged_mb_history.append(mem["nonpaged_mb"])
-        self.mem_paged_mb_history.append(mem["paged_mb"])
-        self.handles_pct_history.append(mem["handles_pct"])
+            self.mem_history.append(mem["used_pct"])
+            self.commit_pct_history.append(mem["commit_pct"])
+            self.mem_avail_gb_history.append(mem["avail_gb"])
+            self.mem_cache_gb_history.append(mem["cache_gb"])
+            self.mem_nonpaged_mb_history.append(mem["nonpaged_mb"])
+            self.mem_paged_mb_history.append(mem["paged_mb"])
+            self.handles_pct_history.append(mem["handles_pct"])
 
-        self.disk_r_history.append(disk["read_mb_s"])
-        self.disk_w_history.append(disk["write_mb_s"])
-        self.disk_r_await_history.append(disk["read_await_ms"])
-        self.disk_r_p50_history.append(disk["read_p50_ms"])
-        self.disk_r_p99_history.append(disk["read_p99_ms"])
-        self.disk_w_await_history.append(disk["write_await_ms"])
-        self.disk_w_p50_history.append(disk["write_p50_ms"])
-        self.disk_w_p99_history.append(disk["write_p99_ms"])
-        self.disk_active_pct_history.append(disk["active_pct"])
-        self.filesys_max_pct_history.append(max_vol_pct)
+            self.disk_r_history.append(disk["read_mb_s"])
+            self.disk_w_history.append(disk["write_mb_s"])
+            self.disk_r_await_history.append(disk["read_await_ms"])
+            self.disk_r_p50_history.append(disk["read_p50_ms"])
+            self.disk_r_p99_history.append(disk["read_p99_ms"])
+            self.disk_w_await_history.append(disk["write_await_ms"])
+            self.disk_w_p50_history.append(disk["write_p50_ms"])
+            self.disk_w_p99_history.append(disk["write_p99_ms"])
+            self.disk_active_pct_history.append(disk["active_pct"])
+            self.filesys_max_pct_history.append(max_vol_pct)
 
-        self.net_rx_history.append(net["rx_kb_s"])
-        self.net_tx_history.append(net["tx_kb_s"])
-        self.net_rtt_p50_history.append(net["rtt_p50_ms"])
-        self.net_rtt_p95_history.append(net["rtt_p95_ms"])
-        self.net_rtt_p99_history.append(net["rtt_p99_ms"])
-        self.net_sendq_p50_history.append(net["sendq_p50_kb"])
-        self.net_sendq_p99_history.append(net["sendq_p99_kb"])
-        self.net_sendq_history.append(net["sendq_max_kb"])
-        self.net_retrans_history.append(float(net["retrans_delta"]))
-        self.net_retrans_pct_history.append(net["retrans_pct"])
-        self.net_estab_history.append(float(net["state_counts"].get("ESTAB", 0)))
-        self.net_close_wait_history.append(float(net["state_counts"].get("CLOSE-WAIT", 0)))
-        self.net_time_wait_history.append(float(net["state_counts"].get("TIME-WAIT", 0)))
+            self.net_rx_history.append(net["rx_kb_s"])
+            self.net_tx_history.append(net["tx_kb_s"])
+            self.net_rtt_p50_history.append(net["rtt_p50_ms"])
+            self.net_rtt_p95_history.append(net["rtt_p95_ms"])
+            self.net_rtt_p99_history.append(net["rtt_p99_ms"])
+            self.net_sendq_p50_history.append(net["sendq_p50_kb"])
+            self.net_sendq_p99_history.append(net["sendq_p99_kb"])
+            self.net_sendq_history.append(net["sendq_max_kb"])
+            self.net_retrans_history.append(float(net["retrans_delta"]))
+            self.net_retrans_pct_history.append(net["retrans_pct"])
+            self.net_estab_history.append(float(net["state_counts"].get("ESTAB", 0)))
+            self.net_close_wait_history.append(float(net["state_counts"].get("CLOSE-WAIT", 0)))
+            self.net_time_wait_history.append(float(net["state_counts"].get("TIME-WAIT", 0)))
 
-        # Record instantaneous stall rates (rate of kernel.all.pressure.*.total) for time-series plots (Finding 3.1 / S1)
-        self.psi_mem_some_history.append(psi_inst["memory.some"])
-        self.psi_mem_full_history.append(psi_inst["memory.full"])
-        self.psi_cpu_some_history.append(psi_inst["cpu.some"])
-        self.psi_irq_full_history.append(psi_inst["irq.full"])
-        self.psi_io_some_history.append(psi_inst["io.some"])
-        self.psi_io_full_history.append(psi_inst["io.full"])
-        self.psi_max_history.append(
-            max(
-                psi_inst["memory.some"],
-                psi_inst["cpu.some"],
-                psi_inst["io.some"],
-                psi_inst["irq.full"],
+            # Record instantaneous stall rates (rate of kernel.all.pressure.*.total) for time-series plots (Finding 3.1 / S1)
+            self.psi_mem_some_history.append(psi_inst["memory.some"])
+            self.psi_mem_full_history.append(psi_inst["memory.full"])
+            self.psi_cpu_some_history.append(psi_inst["cpu.some"])
+            self.psi_irq_full_history.append(psi_inst["irq.full"])
+            self.psi_io_some_history.append(psi_inst["io.some"])
+            self.psi_io_full_history.append(psi_inst["io.full"])
+            self.psi_max_history.append(
+                max(
+                    psi_inst["memory.some"],
+                    psi_inst["cpu.some"],
+                    psi_inst["io.some"],
+                    psi_inst["irq.full"],
+                )
             )
-        )
 
         result = {
             "timestamp": time.strftime("%H:%M:%S"),
             "utc_timestamp": time.strftime("%H:%M:%S UTC", time.gmtime()),
             "window_sec": 60,
-            "hostname": socket.gethostname(),
+            "hostname": self._target_hostname(),
             "ncpu": self.ncpu,
             "cpu": {
                 **cpu,
@@ -867,7 +898,7 @@ class HostTelemetryCollector:
             result,
             posture_lenses=posture_env.get("lenses"),  # type: ignore[arg-type]
             sustained_bad_minutes=bad_a,
-            stale=False,
+            stale=is_unreachable,
         )
         self._last_tick_perf = self._perf_clock()
         self._latest_tick = result
@@ -978,7 +1009,7 @@ class HostTelemetryCollector:
                 },
             }
             self._slice_augmented_histories(out, w_sec)
-            if age_s > 30.0 or bool(out.get("_simulated_stale")):
+            if age_s > 30.0 or bool(out.get("_simulated_stale")) or str((out.get("platform") or {}).get("telemetry_source") or "") == "pmcd_unreachable":
                 posture_lenses = (out.get("posture") or {}).get("lenses")
                 out["holistic"] = evaluate_holistic_verdict(
                     out,
@@ -1102,16 +1133,11 @@ def burn_rates(
     )
 
 
-def create_collector(
+def _create_local_os_collector(
     history_len: int = 3600,
     state_path: Optional[Union[str, os.PathLike]] = None,
     clock: Optional[Callable[[], float]] = None,
 ) -> HostTelemetryCollector:
-    """Return the telemetry collector for the running OS.
-
-    Raises RuntimeError on an OS with no backend rather than starting a collector that
-    would report nothing (fail fast at the platform boundary).
-    """
     if sys.platform == "win32":
         from .windows_collector import WindowsHostTelemetryCollector
 
@@ -1121,3 +1147,44 @@ def create_collector(
 
         return LinuxHostTelemetryCollector(history_len=history_len, state_path=state_path, clock=clock)
     raise RuntimeError(f"pmhost has no telemetry backend for platform {sys.platform!r} (supported: win32, linux)")
+
+
+def create_collector(
+    history_len: int = 3600,
+    state_path: Optional[Union[str, os.PathLike]] = None,
+    clock: Optional[Callable[[], float]] = None,
+    *,
+    use_pmcd: Optional[bool] = None,
+    pmcd_host: Optional[str] = None,
+    pmproxy_url: Optional[str] = None,
+    strict_pmcd: bool = False,
+) -> HostTelemetryCollector:
+    """Return a telemetry collector (pmcd-first via pmproxy PMAPI when requested, else local OS backend)."""
+    env_pmcd = os.environ.get("PMHOST_PMCD_HOST", "").strip()
+    env_strict = os.environ.get("PMHOST_STRICT_PMCD", "").strip().lower() in ("1", "true", "yes")
+    effective_strict = bool(strict_pmcd or env_strict)
+    should_use_pmcd = bool(use_pmcd) if use_pmcd is not None else bool(pmcd_host or env_pmcd)
+
+    if should_use_pmcd:
+        from .pmcd_client import DEFAULT_PMCD_HOST, DEFAULT_PMPROXY_URL, is_localhost_hostspec
+        from .pmcd_collector import PmcdHostTelemetryCollector
+
+        target_host = (pmcd_host or env_pmcd or DEFAULT_PMCD_HOST).strip()
+        proxy_url = (pmproxy_url or os.environ.get("PMHOST_PMPROXY") or DEFAULT_PMPROXY_URL).strip()
+        fallback: Optional[HostTelemetryCollector] = None
+        if is_localhost_hostspec(target_host) and not effective_strict:
+            try:
+                fallback = _create_local_os_collector(history_len=history_len, state_path=None, clock=clock)
+            except RuntimeError:
+                fallback = None
+        return PmcdHostTelemetryCollector(
+            pmcd_host=target_host,
+            pmproxy_url=proxy_url,
+            strict_pmcd=effective_strict,
+            fallback_collector=fallback,
+            history_len=history_len,
+            state_path=state_path,
+            clock=clock,
+        )
+
+    return _create_local_os_collector(history_len=history_len, state_path=state_path, clock=clock)

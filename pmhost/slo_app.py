@@ -7,6 +7,7 @@ and opens the 9-Band Good-Minute SLO & Impact-First Health Dashboard (`http://12
 from __future__ import annotations
 
 import argparse
+import os
 import socket
 import threading
 import time
@@ -32,6 +33,15 @@ def main() -> None:
                         help="another Host name to serve (repeatable); loopback and --host are always allowed")
     parser.add_argument("--state-file", default=str(default_slo_state_path()), metavar="PATH",
                         help="persistent SLO minute state file path (or 'off' to disable)")
+    parser.add_argument("-H", "--pmcd-host", default=os.environ.get("PMHOST_PMCD_HOST", "127.0.0.1:44321"),
+                        help="Target local or remote pmcd host[:port] (default: 127.0.0.1:44321)")
+    parser.add_argument("--pmproxy-url", default=os.environ.get("PMHOST_PMPROXY", "http://127.0.0.1:44322"),
+                        help="pmproxy HTTP/HTTPS PMAPI base URL (default: http://127.0.0.1:44322)")
+    parser.add_argument("--strict-pmcd", action="store_true",
+                        default=os.environ.get("PMHOST_STRICT_PMCD", "").lower() in ("1", "true", "yes"),
+                        help="Disable localhost OS collector fallback when pmcd/pmproxy is unreachable")
+    parser.add_argument("--no-pmcd", action="store_true",
+                        help="Bypass pmcd PMAPI acquisition and use the native local OS collector directly")
     args = parser.parse_args()
 
     url = f"http://{args.host}:{args.port}/slo"
@@ -43,11 +53,27 @@ def main() -> None:
             webbrowser.open(url)
         return
 
+    if args.no_pmcd:
+        collector = _COLLECTOR
+    else:
+        from .pmcd_client import is_localhost_hostspec
+        from .pmcd_collector import PmcdHostTelemetryCollector
+
+        fallback = _COLLECTOR if (is_localhost_hostspec(args.pmcd_host) and not args.strict_pmcd) else None
+        collector = PmcdHostTelemetryCollector(
+            pmcd_host=args.pmcd_host,
+            pmproxy_url=args.pmproxy_url,
+            strict_pmcd=args.strict_pmcd,
+            fallback_collector=fallback,
+            history_len=3600,
+        )
+
     # The same server class as web_server, so both entry points share the Host-header guard.
     srv = ResilientThreadingHTTPServer((args.host, args.port), StatsHandler)
     srv.allowed_hosts = allowed_hosts(args.host, args.allow_host)
-    _COLLECTOR.attach_slo_state_file(args.state_file)
-    _COLLECTOR.start_sampler(interval_s=1.0)
+    srv.collector = collector
+    collector.attach_slo_state_file(args.state_file)
+    collector.start_sampler(interval_s=1.0)
     print(f"Starting pmhost App 2 (9-Band Good-Minute SLO & Impact Dashboard) at {url}")
     if not args.no_browser:
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
@@ -56,8 +82,10 @@ def main() -> None:
     except KeyboardInterrupt:
         pass
     finally:
-        _COLLECTOR.stop_sampler()
-        _COLLECTOR.save_slo_state()
+        collector.stop_sampler()
+        collector.save_slo_state()
+        if collector is not _COLLECTOR:
+            collector.close()
 
 
 if __name__ == "__main__":
