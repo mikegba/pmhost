@@ -121,7 +121,25 @@ class StatsHandler(BaseHTTPRequestHandler):
                     window_sec = int(qs.get("window", ["60"])[0])
                 except (ValueError, IndexError):
                     window_sec = 60
-                coll = getattr(self.server, "collector", _COLLECTOR)
+                req_host = (qs.get("host", [""])[0] or "").strip()
+                pool = getattr(self.server, "pmcd_pool", None)
+                if req_host:
+                    if pool is None:
+                        err = json.dumps({"error": "host_not_allowed", "detail": "Dynamic ?host= pool is disabled"}).encode("utf-8")
+                        self._safe_write(403, "application/json", err)
+                        return
+                    try:
+                        coll = pool.get_collector(req_host)
+                    except PermissionError as exc:
+                        err = json.dumps({"error": "host_not_allowed", "detail": str(exc)}).encode("utf-8")
+                        self._safe_write(403, "application/json", err)
+                        return
+                    except ValueError as exc:
+                        err = json.dumps({"error": "invalid_hostspec", "detail": str(exc)}).encode("utf-8")
+                        self._safe_write(400, "application/json", err)
+                        return
+                else:
+                    coll = getattr(self.server, "collector", _COLLECTOR)
                 snap = coll.view_snapshot(window_sec=window_sec)
                 payload = json.dumps(snap).encode("utf-8")
                 self._safe_write(200, "application/json", payload)
@@ -169,6 +187,19 @@ def main() -> None:
                         help="Disable localhost OS collector fallback when pmcd/pmproxy is unreachable")
     parser.add_argument("--no-pmcd", action="store_true",
                         help="Bypass pmcd PMAPI acquisition and use the native local OS collector directly")
+    parser.add_argument("--allow-pmcd-host", action="append", default=[], metavar="PATTERN",
+                        help="Allowlisted pmcd hostspec or anchored glob for dynamic /api/stats?host= (repeatable; env PMHOST_ALLOW_PMCD_HOSTS)")
+    parser.add_argument("--allow-pmcd-inventory", default=os.environ.get("PMHOST_ALLOW_PMCD_INVENTORY"), metavar="PATH",
+                        help="Path to pmfleet.inventory.v1 JSON manifest allowlisting dynamic ?host= targets")
+    parser.add_argument("--archive-replay", default=os.environ.get("PMHOST_ARCHIVE_REPLAY"), metavar="PATH",
+                        help="Replay a real PCP pmlogger archive via pmproxy PMAPI (/pmapi/context?archivefile=...)")
+    parser.add_argument("--allow-archive-dir", default=os.environ.get("PMHOST_ARCHIVE_ROOT"), metavar="DIR",
+                        help="Mandatory root directory bounding allowed --archive-replay paths (env PMHOST_ARCHIVE_ROOT)")
+    parser.add_argument("--headless", action="store_true",
+                        default=os.environ.get("PMHOST_HEADLESS", "").lower() in ("1", "true", "yes"),
+                        help="Headless edge shipper mode: zero listening HTTP sockets (requires --pmfleet-url)")
+    parser.add_argument("--posture-export-path", default=os.environ.get("PMHOST_POSTURE_EXPORT_PATH"), metavar="PATH",
+                        help="Optional atomic JSON posture file path for upstream PCP pmdajson export")
     parser.add_argument("--pmfleet-url", default=os.environ.get("PMHOST_PMFLEET_URL"),
                         help="Optional pmfleet coordinator URL for outbound signed heartbeat shipping")
     parser.add_argument("--pmfleet-hmac-secret", default=os.environ.get("PMHOST_PMFLEET_HMAC_SECRET"),
@@ -190,26 +221,38 @@ def main() -> None:
     parser.add_argument("--pmfleet-client-key", default=os.environ.get("PMHOST_PMFLEET_CLIENT_KEY"),
                         help="Optional client TLS private key for mTLS to pmfleet (POSIX mode <= 0600)")
     args = parser.parse_args()
-    if args.no_pmcd:
+    if args.headless and not args.pmfleet_url:
+        parser.error("--headless mode requires --pmfleet-url (or PMHOST_PMFLEET_URL)")
+
+    if args.no_pmcd and not args.archive_replay:
         collector = _COLLECTOR
     else:
         from .pmcd_client import is_localhost_hostspec
         from .pmcd_collector import PmcdHostTelemetryCollector
 
-        fallback = _COLLECTOR if (is_localhost_hostspec(args.pmcd_host) and not args.strict_pmcd) else None
+        archive_path = args.archive_replay
+        archive_root = args.allow_archive_dir
+        if archive_path and not archive_root:
+            archive_root = os.path.dirname(os.path.realpath(archive_path))
+        fallback = (
+            _COLLECTOR
+            if (not archive_path and is_localhost_hostspec(args.pmcd_host) and not args.strict_pmcd)
+            else None
+        )
         collector = PmcdHostTelemetryCollector(
             pmcd_host=args.pmcd_host,
             pmproxy_url=args.pmproxy_url,
+            archivefile=archive_path,
+            allowed_archive_root=archive_root,
             strict_pmcd=args.strict_pmcd,
             fallback_collector=fallback,
             history_len=3600,
         )
-    srv = ResilientThreadingHTTPServer((args.host, args.port), StatsHandler)
-    srv.allowed_hosts = allowed_hosts(args.host, args.allow_host)
-    srv.collector = collector
     collector.attach_slo_state_file(args.state_file)
     if args.archive_dir:
         collector.attach_archive_dir(args.archive_dir)
+    if args.posture_export_path:
+        collector.attach_posture_export_path(args.posture_export_path)
     collector.start_sampler(interval_s=1.0)
     shipper: Optional[FleetEdgeShipper] = None
     if args.pmfleet_url:
@@ -227,13 +270,54 @@ def main() -> None:
             role=args.pmfleet_role,
             az=args.pmfleet_az,
             rack=args.pmfleet_rack,
-            pmhost_url=f"http://{args.host}:{args.port}",
+            pmhost_url="" if args.headless else f"http://{args.host}:{args.port}",
             hmac_secret=args.pmfleet_hmac_secret,
             interval_sec=args.pmfleet_interval,
             ssl_context=ssl_ctx,
         )
         shipper.start()
         print(f"pmhost outbound fleet shipper active -> {args.pmfleet_url} (every {args.pmfleet_interval}s)")
+
+    if args.headless:
+        print(f"pmhost running in --headless edge shipper mode (0 listening HTTP ports; target={args.pmcd_host})")
+        stop_ev = threading.Event()
+        try:
+            while not stop_ev.wait(1.0):
+                pass
+        except KeyboardInterrupt:
+            pass
+        finally:
+            if shipper is not None:
+                shipper.stop()
+            collector.stop_sampler()
+            collector.save_slo_state()
+            if collector is not _COLLECTOR:
+                collector.close()
+        return
+
+    from .pmcd_pool import PmcdContextPool, PmcdTargetAllowlist
+
+    env_allow = [x.strip() for x in os.environ.get("PMHOST_ALLOW_PMCD_HOSTS", "").split(",") if x.strip()]
+    extra_allow = list(args.allow_pmcd_host) + env_allow
+    if args.allow_pmcd_inventory:
+        allowlist = PmcdTargetAllowlist.from_inventory_file(
+            Path(args.allow_pmcd_inventory),
+            extra_patterns=extra_allow,
+            default_host=args.pmcd_host,
+        )
+    else:
+        allowlist = PmcdTargetAllowlist(extra_allow, default_host=args.pmcd_host)
+    pmcd_pool = PmcdContextPool(
+        default_collector=collector,
+        default_host=args.pmcd_host,
+        pmproxy_url=args.pmproxy_url,
+        allowlist=allowlist,
+    )
+
+    srv = ResilientThreadingHTTPServer((args.host, args.port), StatsHandler)
+    srv.allowed_hosts = allowed_hosts(args.host, args.allow_host)
+    srv.collector = collector
+    srv.pmcd_pool = pmcd_pool
     src_mode = collector.platform_info().get("telemetry_source", "local")
     print(f"pmhost telemetry source: {src_mode} (target pmcd={args.pmcd_host} via {args.pmproxy_url})")
     print(f"pmhost App 1 (Menu-Bar Pill & Flyouts) listening on http://{args.host}:{args.port}/")
@@ -241,6 +325,7 @@ def main() -> None:
     try:
         srv.serve_forever()
     finally:
+        pmcd_pool.close_all()
         if shipper is not None:
             shipper.stop()
         collector.stop_sampler()

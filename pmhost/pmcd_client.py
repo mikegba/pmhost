@@ -20,6 +20,7 @@ import http.client
 import ipaddress
 import json
 import math
+import os
 import re
 import socket
 import ssl
@@ -32,6 +33,7 @@ DEFAULT_PMCD_HOST = "127.0.0.1:44321"
 DEFAULT_PMPROXY_URL = "http://127.0.0.1:44322"
 MAX_PMAPI_RESPONSE_BYTES = 2 * 1024 * 1024  # 2 MiB safety cap
 _HOSTSPEC_FORBIDDEN_RE = re.compile(r"[\s?#&/\\@'\";\x00-\x1f\x7f]")
+_ARCHIVE_FORBIDDEN_RE = re.compile(r"[?#&'\";\x00-\x1f\x7f]")
 _UINT32_MOD = 1 << 32
 
 
@@ -111,6 +113,39 @@ def is_localhost_hostspec(hostspec: str) -> bool:
         return True
     bare = _extract_host_from_hostspec(hs).lower().strip("[]")
     return bare in ("127.0.0.1", "localhost", "::1")
+
+
+def validate_archivefile(archivefile: str, allowed_root: str | os.PathLike) -> str:
+    """Validate and canonicalize a PCP pmlogger archive path strictly within `allowed_root`.
+
+    Defends against `..` traversal, prefix tricks (`/tmp/arc` vs `/tmp/archive`), query-param
+    injection, and symlink escapes via `os.path.realpath()` + `os.path.commonpath()`.
+    """
+    raw = (archivefile or "").strip()
+    if not raw or len(raw) > 512:
+        raise ValueError("Invalid archivefile path: empty or too long")
+    if _ARCHIVE_FORBIDDEN_RE.search(raw):
+        raise ValueError(f"Invalid archivefile contains forbidden characters: {raw!r}")
+    parts = re.split(r"[\\/]+", raw)
+    if ".." in parts:
+        raise ValueError(f"Archive path traversal ('..') is forbidden: {raw!r}")
+    root_str = os.fspath(allowed_root) if allowed_root is not None else ""
+    if not str(root_str).strip():
+        raise ValueError("Archive replay requires an explicit allowed_archive_root directory")
+
+    real_root = os.path.realpath(str(root_str))
+    candidate = raw if os.path.isabs(raw) else os.path.join(real_root, raw)
+    real_target = os.path.realpath(candidate)
+
+    norm_root = os.path.normcase(real_root)
+    norm_target = os.path.normcase(real_target)
+    try:
+        common = os.path.commonpath([norm_root, norm_target])
+    except ValueError as exc:
+        raise ValueError(f"Archive path {raw!r} is outside allowed root {real_root!r}") from exc
+    if common != norm_root or norm_target == norm_root:
+        raise ValueError(f"Archive path {raw!r} escapes allowed root {real_root!r}")
+    return real_target
 
 
 def resolve_and_validate_pmproxy_url(pmproxy_url: str) -> Tuple[str, str, str, int]:
@@ -234,19 +269,28 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
 
 
 class PmcdPmapiClient:
-    """Thread-safe keep-alive HTTP/HTTPS PMAPI client targeting a specific pmcd via pmproxy."""
+    """Thread-safe keep-alive HTTP/HTTPS PMAPI client targeting a specific pmcd or pmlogger archive via pmproxy."""
 
     def __init__(
         self,
         pmproxy_url: str = DEFAULT_PMPROXY_URL,
         hostspec: str = DEFAULT_PMCD_HOST,
         *,
+        archivefile: Optional[str] = None,
+        allowed_archive_root: Optional[str | os.PathLike] = None,
         timeout_sec: float = 1.5,
         polltimeout: int = 30,
         ssl_context: Optional[ssl.SSLContext] = None,
     ) -> None:
         self.pmproxy_url = (pmproxy_url or DEFAULT_PMPROXY_URL).strip().rstrip("/")
-        self.hostspec = validate_hostspec(hostspec)
+        self.archivefile: Optional[str] = None
+        if archivefile is not None and str(archivefile).strip():
+            if allowed_archive_root is None:
+                raise ValueError("allowed_archive_root is required when archivefile is specified")
+            self.archivefile = validate_archivefile(str(archivefile), allowed_archive_root)
+            self.hostspec = f"archive:{os.path.basename(self.archivefile)}"
+        else:
+            self.hostspec = validate_hostspec(hostspec)
         self.timeout_sec = max(0.2, float(timeout_sec))
         self.polltimeout = max(10, min(300, int(polltimeout)))
         self.ssl_context = ssl_context
@@ -344,7 +388,10 @@ class PmcdPmapiClient:
             return self._open_context_unlocked()
 
     def _open_context_unlocked(self) -> int:
-        qs = f"hostspec={quote(self.hostspec, safe=':.[]-')}&polltimeout={self.polltimeout}"
+        if self.archivefile:
+            qs = f"archivefile={quote(self.archivefile, safe=':/\\.-_')}&polltimeout={self.polltimeout}"
+        else:
+            qs = f"hostspec={quote(self.hostspec, safe=':.[]-')}&polltimeout={self.polltimeout}"
         status, data = self._get_json_unlocked(f"/pmapi/context?{qs}")
         if status != 200 or not isinstance(data.get("context"), int):
             msg = data.get("message") or f"HTTP {status}"

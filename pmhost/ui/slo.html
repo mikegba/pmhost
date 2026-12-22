@@ -2073,7 +2073,17 @@
 
     async function fetchAndRender() {
       try {
-        const res = await fetch(`/api/stats?window=${selectedWindowSec}`, { cache: "no-store" });
+        const useHost = targetHostParam && !String(canonicalSource || "").startsWith("sim:");
+        const hostQs = useHost ? `&host=${encodeURIComponent(targetHostParam)}` : "";
+        const res = await fetch(`/api/stats?window=${selectedWindowSec}${hostQs}`, { cache: "no-store" });
+        if (res.status === 403 && useHost) {
+          const b = document.getElementById("target-host-banner");
+          if (b) {
+            b.textContent = `Target ${targetHostParam} is not allowlisted on this pmhost server (HTTP 403)`;
+            b.classList.remove("hidden");
+          }
+          return;
+        }
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const raw = escapeApiStrings(await res.json());
         fetchFailed = false;
