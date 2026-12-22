@@ -1324,7 +1324,17 @@
 
     async function pollStats() {
       try {
-        const res = await fetch(`/api/stats?window=${selectedWindowSec}`, { cache: "no-store" });
+        const useHost = targetHostParam && !String(canonicalSource || "").startsWith("sim:");
+        const hostQs = useHost ? `&host=${encodeURIComponent(targetHostParam)}` : "";
+        const res = await fetch(`/api/stats?window=${selectedWindowSec}${hostQs}`, { cache: "no-store" });
+        if (res.status === 403 && useHost) {
+          const b = document.getElementById("target-host-banner");
+          if (b) {
+            b.textContent = `Target ${targetHostParam} is not allowlisted on this pmhost server (HTTP 403)`;
+            b.classList.remove("hidden");
+          }
+          return;
+        }
         if (res.ok) {
           liveData = escapeApiStrings(await res.json());
           renderDashboard(getEffectiveData());

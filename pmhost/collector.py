@@ -232,6 +232,8 @@ class HostTelemetryCollector:
         self._slo_restored_minutes: int = 0
         self._latest_tick: Optional[Dict] = None
         self._last_tick_perf: Optional[float] = None
+        self._posture_export_path: Optional[Path] = None
+        self._last_posture_export_mono: float = 0.0
         self._lock = threading.RLock()
         self._sampler_stop = threading.Event()
         self._sampler_thread_ref: List[Optional[threading.Thread]] = [None]
@@ -892,8 +894,18 @@ class HostTelemetryCollector:
             },
             "slis": slis,
         }
-        posture_env = self.posture_evaluator.evaluate(result)
+        posture_env = self._evaluate_posture(result)
         result["posture"] = posture_env
+        if self._posture_export_path is not None:
+            now_m = time.monotonic()
+            if (now_m - self._last_posture_export_mono) >= 60.0 or self._last_posture_export_mono == 0.0:
+                try:
+                    from .posture_bridge import write_posture_json_atomic
+
+                    write_posture_json_atomic(posture_env, self._posture_export_path)
+                    self._last_posture_export_mono = now_m
+                except Exception:
+                    pass
         result["holistic"] = evaluate_holistic_verdict(
             result,
             posture_lenses=posture_env.get("lenses"),  # type: ignore[arg-type]
@@ -924,6 +936,7 @@ class HostTelemetryCollector:
                 **base["collector"],
                 "age_s": age_s,
             }
+            out["watchdog"] = self._watchdog_info(age_s)
             out["cpu"] = {
                 **base["cpu"],
                 "history": sw(self.cpu_history, w_sec, rollup="mean"),
@@ -1022,6 +1035,26 @@ class HostTelemetryCollector:
     def attach_archive_dir(self, archive_dir: Optional[Union[str, os.PathLike]]) -> None:
         """Configure a PCP pmlogger archive directory for the 28-day Good-Minute SLO horizon."""
         self.pmlogger_reader.set_archive_dir(archive_dir)
+
+    def attach_posture_export_path(self, export_path: Optional[Union[str, os.PathLike]]) -> None:
+        """Configure an atomic JSON posture file path for upstream PCP `pmdajson` export."""
+        with self._lock:
+            self._posture_export_path = Path(export_path) if export_path else None
+            self._last_posture_export_mono = 0.0
+
+    def _evaluate_posture(self, snap: Dict) -> Dict[str, object]:
+        """Evaluate Plane C posture (overridden by PmcdHostTelemetryCollector for remote targets)."""
+        return self.posture_evaluator.evaluate(snap)
+
+    def _watchdog_info(self, age_s: float) -> Dict[str, object]:
+        """Return self-monitoring watchdog state for `/api/stats`."""
+        return {
+            "poll_age_s": round(max(0.0, float(age_s)), 2),
+            "pmcd_consecutive_failures": 0,
+            "tier2_last_age_s": None,
+            "tier2_skipped_reason": None,
+            "stalled": bool(age_s > 10.0),
+        }
 
     def sample(self, window_sec: int = 60) -> Dict:
         with self._lock:

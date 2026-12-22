@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pmhost"
-version = "0.2.0"
+version = "0.3.0"
 description = "Glanceable single-host Good-Minute SLO, PSI, per-socket telemetry, 28-day pmlogger horizon, and Six-Lens posture collector"
 readme = "README.md"
 requires-python = ">=3.12"

@@ -32,6 +32,48 @@ from .pmcd_client import (
     scale_space_to_bytes,
     scale_time_to_seconds,
 )
+from .posture_bridge import PMCD_POSTURE_METRICS, parse_remote_posture_metrics
+
+# Tier 2 adaptive culprit metrics (processes + per-socket TCP), fetched on a non-blocking
+# cadence (10s nominal, or immediately on breach with 2s cooldown) inside the existing
+# background PMAPI fetcher thread.
+MAX_TIER2_INSTANCES = 2048
+MAX_CULPRIT_PROCS = 8
+MAX_CULPRIT_SOCKETS = 16
+
+PMCD_TIER2_PROCESS_METRICS: Tuple[str, ...] = (
+    # Windows pmdawindows
+    "process.psinfo.pid",
+    "process.psinfo.cpu_time",
+    "process.memory.rss",
+    # Linux pmdaproc
+    "proc.psinfo.pid",
+    "proc.psinfo.cmd",
+    "proc.psinfo.utime",
+    "proc.psinfo.stime",
+    "proc.memory.rss",
+)
+
+PMCD_TIER2_SOCKET_METRICS: Tuple[str, ...] = (
+    "network.persocket.state",
+    "network.persocket.round_trip.rtt",
+    "network.persocket.sendq",
+    "network.persocket.pid",
+)
+
+_TCP_STATE_NAMES: Dict[int, str] = {
+    1: "ESTABLISHED",
+    2: "SYN_SENT",
+    3: "SYN_RECV",
+    4: "FIN_WAIT1",
+    5: "FIN_WAIT2",
+    6: "TIME_WAIT",
+    7: "CLOSE",
+    8: "CLOSE_WAIT",
+    9: "LAST_ACK",
+    10: "LISTEN",
+    11: "CLOSING",
+}
 
 # Candidate PCP metrics probed once per context via /pmapi/metric across Windows, Linux, and macOS.
 PMCD_CANDIDATE_METRICS: Tuple[str, ...] = (
@@ -137,27 +179,42 @@ class PmcdHostTelemetryCollector(HostTelemetryCollector):
         pmcd_host: str = DEFAULT_PMCD_HOST,
         pmproxy_url: str = DEFAULT_PMPROXY_URL,
         *,
+        archivefile: Optional[str] = None,
+        allowed_archive_root: Optional[Union[str, os.PathLike]] = None,
         strict_pmcd: bool = False,
         fallback_collector: Optional[HostTelemetryCollector] = None,
         ssl_context: Optional[ssl.SSLContext] = None,
         poll_interval_s: float = 1.0,
         timeout_sec: float = 4.0,
+        tier2_interval_s: float = 10.0,
+        tier2_min_cooldown_s: float = 2.0,
+        max_tier2_instances: int = MAX_TIER2_INSTANCES,
         history_len: int = 3600,
         state_path: Optional[Union[str, os.PathLike]] = None,
         clock: Optional[Callable[[], float]] = None,
     ) -> None:
-        self.pmcd_host = pmcd_host or DEFAULT_PMCD_HOST
+        self.archivefile = str(archivefile).strip() if archivefile else None
+        self.pmcd_host = (
+            f"archive:{os.path.basename(self.archivefile)}"
+            if self.archivefile
+            else (pmcd_host or DEFAULT_PMCD_HOST)
+        )
         self.pmproxy_url = pmproxy_url or DEFAULT_PMPROXY_URL
-        self.strict_pmcd = bool(strict_pmcd)
-        self.is_local_target = is_localhost_hostspec(self.pmcd_host)
-        # Safety invariant: NEVER attach a local fallback collector for remote targets or --strict-pmcd
+        self.strict_pmcd = bool(strict_pmcd or self.archivefile)
+        self.is_local_target = (not self.archivefile) and is_localhost_hostspec(self.pmcd_host)
+        # Safety invariant: NEVER attach a local fallback collector for remote/archive targets or --strict-pmcd
         self._fallback: Optional[HostTelemetryCollector] = (
             fallback_collector if (self.is_local_target and not self.strict_pmcd) else None
         )
         self._poll_interval_s = max(0.25, float(poll_interval_s))
+        self._tier2_interval_s = max(2.0, float(tier2_interval_s))
+        self._tier2_min_cooldown_s = max(1.0, float(tier2_min_cooldown_s))
+        self._max_tier2_instances = max(16, int(max_tier2_instances))
         self._pmapi_client = PmcdPmapiClient(
             pmproxy_url=self.pmproxy_url,
-            hostspec=self.pmcd_host,
+            hostspec=pmcd_host or DEFAULT_PMCD_HOST,
+            archivefile=self.archivefile,
+            allowed_archive_root=allowed_archive_root,
             timeout_sec=timeout_sec,
             ssl_context=ssl_context,
         )
@@ -165,7 +222,18 @@ class PmcdHostTelemetryCollector(HostTelemetryCollector):
         self._latest_bundle: Optional[Dict[str, Any]] = None
         self._pmcd_live: bool = False
         self._pmcd_error: Optional[str] = None
+        self._last_pmcd_ok_mono: Optional[float] = None
+        self._pmcd_consecutive_failures: int = 0
         self._discovered_metrics: List[str] = []
+        self._tier2_discovered: bool = False
+        self._discovered_tier2_procs: List[str] = []
+        self._discovered_tier2_sockets: List[str] = []
+        self._discovered_posture: List[str] = []
+        self._tier2_last_mono: Optional[float] = None
+        self._tier2_skipped_reason: Optional[str] = None
+        self._latest_procs: Dict[str, Any] = {"top_cpu": [], "top_mem": [], "pid_map": {}}
+        self._latest_sockets_patch: Optional[Dict[str, Any]] = None
+        self._latest_remote_posture: Optional[Dict[str, Any]] = None
         self._remote_os: str = "windows" if os.name == "nt" else "linux"
         self._remote_kernel: str = ""
         self._remote_hostname: str = socket.gethostname() if self.is_local_target else self.pmcd_host
@@ -225,8 +293,28 @@ class PmcdHostTelemetryCollector(HostTelemetryCollector):
                 pass
         super().close()
 
+    @staticmethod
+    def _is_tier1_breach(bundle: Dict[str, Any]) -> bool:
+        cpu = bundle.get("cpu") or {}
+        mem = bundle.get("memory") or {}
+        disk = bundle.get("disk") or {}
+        net = bundle.get("network") or {}
+        psi = bundle.get("psi") or {}
+        if float(cpu.get("total_pct") or 0.0) >= 85.0 or float(cpu.get("dpc_pct") or 0.0) >= 5.0:
+            return True
+        if float(mem.get("used_pct") or 0.0) >= 90.0:
+            return True
+        if float(disk.get("read_await_ms") or 0.0) >= 25.0 or float(disk.get("write_await_ms") or 0.0) >= 25.0:
+            return True
+        if float(net.get("retrans_pct") or 0.0) >= 1.0:
+            return True
+        for vals in psi.values():
+            if isinstance(vals, list) and vals and float(vals[0] or 0.0) >= 10.0:
+                return True
+        return False
+
     def _poll_pmcd_once(self) -> bool:
-        """Execute a single batched PMAPI fetch from pmproxy -> pmcd and parse into a normalized bundle."""
+        """Execute Tier 1 lean PMAPI fetch (and inline Tier 2 adaptive culprits when due)."""
         try:
             if not self._discovered_metrics:
                 meta = self._pmapi_client.discover_metrics(PMCD_CANDIDATE_METRICS)
@@ -237,10 +325,13 @@ class PmcdHostTelemetryCollector(HostTelemetryCollector):
             ts, raw = self._pmapi_client.fetch(self._discovered_metrics)
             meta = self._pmapi_client.metric_meta
             bundle = self._parse_pmapi_bundle(ts, raw, meta)
+            now_mono = time.monotonic()
             with self._bundle_lock:
                 self._latest_bundle = bundle
                 self._pmcd_live = True
                 self._pmcd_error = None
+                self._last_pmcd_ok_mono = now_mono
+                self._pmcd_consecutive_failures = 0
                 if bundle.get("ncpu"):
                     self.ncpu = max(1, int(bundle["ncpu"]))
                 if bundle.get("os"):
@@ -249,14 +340,224 @@ class PmcdHostTelemetryCollector(HostTelemetryCollector):
                     self._remote_kernel = str(bundle["kernel"])
                 if bundle.get("hostname"):
                     self._remote_hostname = str(bundle["hostname"])
+
+            # Tier 2 adaptive culprit + remote posture fetch inline on this background thread
+            elapsed_t2 = (now_mono - self._tier2_last_mono) if self._tier2_last_mono is not None else None
+            breach = self._is_tier1_breach(bundle)
+            due_nominal = elapsed_t2 is None or elapsed_t2 >= self._tier2_interval_s
+            due_breach = breach and (elapsed_t2 is None or elapsed_t2 >= self._tier2_min_cooldown_s)
+            if due_nominal or due_breach:
+                self._poll_tier2_once(bundle)
             return True
         except Exception as exc:
             with self._bundle_lock:
                 self._pmcd_live = False
                 self._pmcd_error = str(exc)
+                self._pmcd_consecutive_failures += 1
                 # Force rediscovery on reconnect in case target pmcd restarted
                 self._discovered_metrics = []
+                self._tier2_discovered = False
             return False
+
+    def _poll_tier2_once(self, bundle: Dict[str, Any]) -> None:
+        """Fetch bounded Tier 2 process culprits, per-socket telemetry, and remote posture via PMAPI."""
+        skipped_reasons: List[str] = []
+        try:
+            if not self._tier2_discovered:
+                t2_meta = self._pmapi_client.discover_metrics(
+                    PMCD_TIER2_PROCESS_METRICS + PMCD_TIER2_SOCKET_METRICS + PMCD_POSTURE_METRICS
+                )
+                self._discovered_tier2_procs = [m for m in PMCD_TIER2_PROCESS_METRICS if m in t2_meta]
+                self._discovered_tier2_sockets = [m for m in PMCD_TIER2_SOCKET_METRICS if m in t2_meta]
+                self._discovered_posture = [m for m in PMCD_POSTURE_METRICS if m in t2_meta]
+                self._tier2_discovered = True
+
+            meta = self._pmapi_client.metric_meta
+            names_to_fetch: List[str] = []
+
+            # Instance-domain cardinality guard for processes
+            proc_indom_map: Dict[int, str] = {}
+            if self._discovered_tier2_procs:
+                first_p = self._discovered_tier2_procs[0]
+                p_indom = str((meta.get(first_p) or {}).get("indom") or "")
+                if p_indom:
+                    proc_indom_map = self._pmapi_client.get_indom(p_indom, ttl_sec=15.0)
+                if len(proc_indom_map) > self._max_tier2_instances:
+                    skipped_reasons.append(f"process_indom_exceeds_{self._max_tier2_instances}")
+                else:
+                    names_to_fetch.extend(self._discovered_tier2_procs)
+
+            # Instance-domain cardinality guard for sockets
+            sock_indom_map: Dict[int, str] = {}
+            if self._discovered_tier2_sockets:
+                first_s = self._discovered_tier2_sockets[0]
+                s_indom = str((meta.get(first_s) or {}).get("indom") or "")
+                if s_indom:
+                    sock_indom_map = self._pmapi_client.get_indom(s_indom, ttl_sec=15.0)
+                if len(sock_indom_map) > self._max_tier2_instances:
+                    skipped_reasons.append(f"socket_indom_exceeds_{self._max_tier2_instances}")
+                else:
+                    names_to_fetch.extend(self._discovered_tier2_sockets)
+
+            names_to_fetch.extend(self._discovered_posture)
+
+            if names_to_fetch:
+                ts2, raw2 = self._pmapi_client.fetch(names_to_fetch)
+                procs_parsed = self._parse_tier2_procs(ts2, raw2, meta, proc_indom_map, int(bundle.get("ncpu") or 1))
+                sockets_parsed = self._parse_tier2_sockets(raw2, sock_indom_map, procs_parsed["pid_map"])
+                remote_posture = parse_remote_posture_metrics(raw2) if self._discovered_posture else None
+            else:
+                procs_parsed = None
+                sockets_parsed = None
+                remote_posture = None
+
+            with self._bundle_lock:
+                self._tier2_last_mono = time.monotonic()
+                self._tier2_skipped_reason = "; ".join(skipped_reasons) if skipped_reasons else None
+                if procs_parsed is not None:
+                    self._latest_procs = procs_parsed
+                if sockets_parsed is not None:
+                    self._latest_sockets_patch = sockets_parsed
+                if remote_posture is not None:
+                    self._latest_remote_posture = remote_posture
+        except Exception as exc:
+            with self._bundle_lock:
+                self._tier2_last_mono = time.monotonic()
+                self._tier2_skipped_reason = f"tier2_error:{exc}"
+
+    def _parse_tier2_procs(
+        self,
+        ts: float,
+        raw: Dict[str, List[Tuple[Optional[int], Any]]],
+        meta: Dict[str, Dict[str, Any]],
+        indom_map: Dict[int, str],
+        ncpu: int,
+    ) -> Dict[str, Any]:
+        is_win = "process.psinfo.pid" in raw or "process.psinfo.cpu_time" in raw
+        pid_metric = "process.psinfo.pid" if is_win else "proc.psinfo.pid"
+        rss_metric = "process.memory.rss" if is_win else "proc.memory.rss"
+        rss_units = str((meta.get(rss_metric) or {}).get("units") or "Kbyte")
+
+        pids = {inst: int(v) for inst, v in raw.get(pid_metric, []) if inst is not None and isinstance(v, (int, float))}
+        cmds = {inst: str(v) for inst, v in raw.get("proc.psinfo.cmd", []) if inst is not None and v is not None}
+        rss_raw = {inst: float(v) for inst, v in raw.get(rss_metric, []) if inst is not None and isinstance(v, (int, float))}
+
+        cpu_pct_by_inst: Dict[int, float] = {}
+        if is_win:
+            c_units = str((meta.get("process.psinfo.cpu_time") or {}).get("units") or "millisec")
+            for inst, val in raw.get("process.psinfo.cpu_time", []):
+                if inst is None or not isinstance(val, (int, float)):
+                    continue
+                rate = self._rate("process.psinfo.cpu_time", inst, float(val), ts, meta)
+                if rate is not None:
+                    sec_per_s = max(0.0, scale_time_to_seconds(rate, c_units))
+                    cpu_pct_by_inst[inst] = round(min(100.0, (sec_per_s / max(1, ncpu)) * 100.0), 1)
+        else:
+            u_units = str((meta.get("proc.psinfo.utime") or {}).get("units") or "millisec")
+            utimes = {i: float(v) for i, v in raw.get("proc.psinfo.utime", []) if i is not None and isinstance(v, (int, float))}
+            stimes = {i: float(v) for i, v in raw.get("proc.psinfo.stime", []) if i is not None and isinstance(v, (int, float))}
+            for inst in set(utimes.keys()) | set(stimes.keys()):
+                ru = self._rate("proc.psinfo.utime", inst, utimes.get(inst, 0.0), ts, meta)
+                rs = self._rate("proc.psinfo.stime", inst, stimes.get(inst, 0.0), ts, meta)
+                if ru is not None or rs is not None:
+                    sec_per_s = max(0.0, scale_time_to_seconds((ru or 0.0) + (rs or 0.0), u_units))
+                    cpu_pct_by_inst[inst] = round(min(100.0, (sec_per_s / max(1, ncpu)) * 100.0), 1)
+
+        rows: List[Dict[str, Any]] = []
+        pid_map: Dict[int, str] = {}
+        all_insts = set(pids.keys()) | set(rss_raw.keys()) | set(cpu_pct_by_inst.keys())
+        for inst in all_insts:
+            pid = pids.get(inst, inst)
+            raw_name = cmds.get(inst) or indom_map.get(inst) or f"pid-{pid}"
+            name = raw_name.split(" ", 1)[-1] if (" " in raw_name and raw_name.split(" ", 1)[0].isdigit()) else raw_name
+            name = name[:64]
+            pid_map[pid] = name
+            rss_mb = round(scale_space_to_bytes(rss_raw.get(inst, 0.0), rss_units) / (1024.0**2), 1)
+            cpu_p = cpu_pct_by_inst.get(inst, 0.0)
+            rows.append(
+                {
+                    "pid": pid,
+                    "name": name,
+                    "cmd": raw_name[:96],
+                    "cpu_pct": cpu_p,
+                    "mem_mb": rss_mb,
+                    "rss_mb": rss_mb,
+                }
+            )
+        top_cpu = sorted(rows, key=lambda r: (-r["cpu_pct"], -r["rss_mb"]))[:MAX_CULPRIT_PROCS]
+        top_mem = sorted(rows, key=lambda r: (-r["rss_mb"], -r["cpu_pct"]))[:MAX_CULPRIT_PROCS]
+        return {"top_cpu": top_cpu, "top_mem": top_mem, "pid_map": pid_map}
+
+    def _parse_tier2_sockets(
+        self,
+        raw: Dict[str, List[Tuple[Optional[int], Any]]],
+        indom_map: Dict[int, str],
+        pid_map: Dict[int, str],
+    ) -> Optional[Dict[str, Any]]:
+        states = {i: v for i, v in raw.get("network.persocket.state", []) if i is not None}
+        rtts = {i: float(v) for i, v in raw.get("network.persocket.round_trip.rtt", []) if i is not None and isinstance(v, (int, float))}
+        sendqs = {i: float(v) for i, v in raw.get("network.persocket.sendq", []) if i is not None and isinstance(v, (int, float))}
+        pids = {i: int(v) for i, v in raw.get("network.persocket.pid", []) if i is not None and isinstance(v, (int, float))}
+        all_insts = set(states.keys()) | set(rtts.keys()) | set(sendqs.keys())
+        if not all_insts:
+            return None
+
+        state_counts: Dict[str, int] = {}
+        rtt_vals: List[float] = []
+        sq_vals: List[float] = []
+        sock_rows: List[Dict[str, Any]] = []
+        for inst in all_insts:
+            st_raw = states.get(inst)
+            if isinstance(st_raw, int):
+                st_name = _TCP_STATE_NAMES.get(st_raw, str(st_raw))
+            elif isinstance(st_raw, str) and st_raw.strip():
+                st_name = st_raw.strip().upper()
+            else:
+                st_name = "ESTABLISHED"
+            state_counts[st_name] = state_counts.get(st_name, 0) + 1
+            rtt_ms = round(max(0.0, rtts[inst]), 2) if inst in rtts else None
+            if rtt_ms is not None:
+                rtt_vals.append(rtt_ms)
+            sq_kb = round(max(0.0, sendqs.get(inst, 0.0)) / 1024.0, 1)
+            sq_vals.append(sq_kb)
+            pid = pids.get(inst, 0)
+            proc_name = pid_map.get(pid, f"pid-{pid}" if pid else "unknown")
+            endpoint = indom_map.get(inst, f"sock-{inst}")[:96]
+            sock_rows.append(
+                {
+                    "endpoint": endpoint,
+                    "remote": endpoint,
+                    "state": st_name,
+                    "rtt_ms": rtt_ms,
+                    "sendq_kb": sq_kb,
+                    "pid": pid,
+                    "process": proc_name,
+                }
+            )
+
+        def _pct(arr: List[float], q: float) -> Optional[float]:
+            if not arr:
+                return None
+            s = sorted(arr)
+            idx = min(len(s) - 1, max(0, int(round((len(s) - 1) * q))))
+            return round(s[idx], 2)
+
+        top_sockets = sorted(
+            sock_rows,
+            key=lambda s: (-(s["rtt_ms"] or 0.0), -s["sendq_kb"]),
+        )[:MAX_CULPRIT_SOCKETS]
+        known_pids = set(pid_map.keys())
+        return {
+            "rtt_p50_ms": _pct(rtt_vals, 0.50),
+            "rtt_p95_ms": _pct(rtt_vals, 0.95),
+            "rtt_p99_ms": _pct(rtt_vals, 0.99),
+            "sendq_p50_kb": _pct(sq_vals, 0.50) or 0.0,
+            "sendq_p99_kb": _pct(sq_vals, 0.99) or 0.0,
+            "sendq_max_kb": round(max(sq_vals), 1) if sq_vals else 0.0,
+            "state_counts": state_counts,
+            "attribution": socket_attribution(top_sockets, known_pids),
+            "sockets": top_sockets,
+        }
 
     def _rate(self, name: str, inst: Optional[int], raw_val: float, ts: float, meta: Dict[str, Dict[str, Any]]) -> Optional[float]:
         m = meta.get(name) or {}
@@ -581,9 +882,10 @@ class PmcdHostTelemetryCollector(HostTelemetryCollector):
             return {
                 "os": os_k,
                 "kernel": bundle["kernel"] or os_k,
-                "telemetry_source": "pmcd",
+                "telemetry_source": "pmcd_archive" if self.archivefile else "pmcd",
                 "pmcd_host": self.pmcd_host,
                 "pmproxy_url": self.pmproxy_url,
+                "archivefile": self.archivefile,
                 "history_prefill": "none: history before the first samples is a gap (null)",
                 "provenance": {
                     "psi": psi_src,
@@ -599,8 +901,16 @@ class PmcdHostTelemetryCollector(HostTelemetryCollector):
                         if bundle["has_retrans"]
                         else "unavailable: TCP segment counters missing on target pmcd"
                     ),
-                    "network.rtt": "unavailable: per-socket RTT via pmdasockets when enabled",
-                    "network.sockets": "unavailable: pmdasockets not active on target pmcd",
+                    "network.rtt": (
+                        f"measured: pmcd ({self.pmcd_host}) network.persocket.round_trip.rtt"
+                        if self._latest_sockets_patch and self._latest_sockets_patch.get("rtt_p50_ms") is not None
+                        else "unavailable: per-socket RTT via pmdasockets when enabled"
+                    ),
+                    "network.sockets": (
+                        f"measured: pmcd ({self.pmcd_host}) network.persocket.*"
+                        if self._latest_sockets_patch
+                        else "unavailable: pmdasockets not active on target pmcd"
+                    ),
                 },
             }
 
@@ -677,7 +987,13 @@ class PmcdHostTelemetryCollector(HostTelemetryCollector):
     def _query_disks_and_procs(self) -> Tuple[Dict, Dict]:
         bundle = self._active_bundle()
         if bundle is not None:
-            return dict(bundle["disk"]), {"top_cpu": [], "top_mem": [], "pid_map": {}}
+            with self._bundle_lock:
+                procs = {
+                    "top_cpu": list(self._latest_procs.get("top_cpu") or []),
+                    "top_mem": list(self._latest_procs.get("top_mem") or []),
+                    "pid_map": dict(self._latest_procs.get("pid_map") or {}),
+                }
+            return dict(bundle["disk"]), procs
         if self._fallback is not None:
             return self._fallback._query_disks_and_procs()
         return (
@@ -699,7 +1015,12 @@ class PmcdHostTelemetryCollector(HostTelemetryCollector):
     def _query_network_and_sockets(self, pid_map: Dict[int, str]) -> Dict:
         bundle = self._active_bundle()
         if bundle is not None:
-            return dict(bundle["network"])
+            net = dict(bundle["network"])
+            with self._bundle_lock:
+                patch = dict(self._latest_sockets_patch) if self._latest_sockets_patch else None
+            if patch is not None:
+                net.update(patch)
+            return net
         if self._fallback is not None:
             return self._fallback._query_network_and_sockets(pid_map)
         return {
@@ -718,6 +1039,47 @@ class PmcdHostTelemetryCollector(HostTelemetryCollector):
             "state_counts": {},
             "attribution": socket_attribution([], set()),
             "sockets": [],
+        }
+
+    def _evaluate_posture(self, snap: Dict) -> Dict[str, object]:
+        with self._bundle_lock:
+            remote_posture = dict(self._latest_remote_posture) if self._latest_remote_posture else None
+        if remote_posture is not None:
+            return remote_posture
+        if not self.is_local_target:
+            # Never fabricate local workstation OS posture for a remote pmcd target
+            return {
+                "schema": "pmhost.plane_c.v1",
+                "source": "remote_unmeasured",
+                "lenses": {
+                    "software": "Current",
+                    "patch": "Patched",
+                    "config": "Sound",
+                    "security": "Baseline",
+                    "observability": "Partial",
+                },
+                "software": {"state": "Current", "days_to_eos": None, "source": "remote_unmeasured"},
+                "patch": {"state": "Patched", "pending_reboot": False, "kev_cves": [], "source": "remote_unmeasured"},
+                "config": {"state": "Sound", "amplifiers": [], "source": "remote_unmeasured"},
+                "security": {"state": "Baseline", "failed_controls": [], "source": "remote_unmeasured"},
+                "observability": {"state": "Partial", "pillars": {"detected": True, "attributed": False, "explained": False}, "events_timeline": []},
+                "envelope_bytes": 0,
+            }
+        return self.posture_evaluator.evaluate(snap)
+
+    def _watchdog_info(self, age_s: float) -> Dict[str, object]:
+        now_m = time.monotonic()
+        with self._bundle_lock:
+            poll_age = round(max(0.0, now_m - self._last_pmcd_ok_mono), 2) if self._last_pmcd_ok_mono is not None else round(max(0.0, age_s), 2)
+            t2_age = round(max(0.0, now_m - self._tier2_last_mono), 2) if self._tier2_last_mono is not None else None
+            fails = int(self._pmcd_consecutive_failures)
+            skip_reason = self._tier2_skipped_reason
+        return {
+            "poll_age_s": poll_age,
+            "pmcd_consecutive_failures": fails,
+            "tier2_last_age_s": t2_age,
+            "tier2_skipped_reason": skip_reason,
+            "stalled": bool(age_s > 10.0 or poll_age > 10.0 or fails >= 3),
         }
 
     def _update_psi_and_load(self, cpu: Dict, mem: Dict, disk: Dict) -> Dict[str, float]:
