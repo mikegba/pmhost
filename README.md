@@ -127,6 +127,8 @@ python -m pmhost.app
 
 `pmhost` includes a complete **Dashboards-as-Code Grafana Suite** and **Good-Minute SLI/SLO Architecture** built to Lachlan Ness's *"Host and Platform Health Dashboards: Design and Layout Guide"* (Nov 2026) and John O'Shea's operational visibility principles:
 
+- **White Paper (Data-Driven Technical Rationale & Evidence):** [`docs/PMHOST_WHITE_PAPER.md`](docs/PMHOST_WHITE_PAPER.md)
+- **User Guide (Platform/Support Engineers & Incident Responders):** [`docs/PMHOST_USER_GUIDE.md`](docs/PMHOST_USER_GUIDE.md)
 - **SLI/SLO & Runbook Design Guide:** [`docs/SLO_AND_DASHBOARD_DESIGN.md`](docs/SLO_AND_DASHBOARD_DESIGN.md)
 - **Narrative Discussion — Uplifted PCP + `pmhost` vs. Default Splunk Observability Cloud:** [`docs/PCP_VS_SPLUNK_OC_DISCUSSION.md`](docs/PCP_VS_SPLUNK_OC_DISCUSSION.md) *(and MS Word [`docs/PCP_VS_SPLUNK_OC_DISCUSSION.docx`](docs/PCP_VS_SPLUNK_OC_DISCUSSION.docx))*
 - **Import-Ready Grafana Dashboard JSON (41 Panels, 9 Canonical Bands):** [`grafana/pcp_windows_host_and_socket_health_dashboard.json`](grafana/pcp_windows_host_and_socket_health_dashboard.json)
