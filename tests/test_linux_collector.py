@@ -195,9 +195,18 @@ class StealInComputeSliTest(unittest.TestCase):
 
 class FactoryTest(unittest.TestCase):
     def test_unsupported_platform_fails_fast(self) -> None:
-        with mock.patch.object(collector_mod.sys, "platform", "darwin"):
-            with self.assertRaisesRegex(RuntimeError, "no telemetry backend for platform 'darwin'"):
+        with mock.patch.object(collector_mod.sys, "platform", "freebsd"):
+            with self.assertRaisesRegex(RuntimeError, "no telemetry backend for platform 'freebsd'"):
                 collector_mod.create_collector(history_len=60)
+
+    def test_darwin_platform_dispatches_strict_pmcd_collector(self) -> None:
+        with mock.patch.object(collector_mod.sys, "platform", "darwin"):
+            coll = collector_mod.create_collector(history_len=60, pmproxy_url="http://127.0.0.1:1")
+            try:
+                self.assertEqual(type(coll).__name__, "PmcdHostTelemetryCollector")
+                self.assertTrue(coll.strict_pmcd)  # type: ignore[attr-defined]
+            finally:
+                coll.close()
 
 
 @unittest.skipUnless(IS_LINUX, "Linux parsers import pwd")

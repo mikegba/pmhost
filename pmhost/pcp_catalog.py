@@ -28,12 +28,27 @@ OS_VOCABULARY: Dict[str, Dict[str, str]] = {
         "handles_label": "Allocated File Descriptors (file-nr)",
         "socket_source_label": "NETLINK_SOCK_DIAG tcp_info",
     },
+    "darwin": {
+        "irq_label": "Thermal / Kernel Pressure (Mach N/A)",
+        "irq_short": "Therm",
+        "commit_label": "VM Swap + Compressor",
+        "pool_nonpaged_label": "Wired RAM (Kernel)",
+        "pool_paged_label": "Compressed RAM (XNU)",
+        "handles_label": "Open Files (vfs.files)",
+        "socket_source_label": "Darwin pcblist_n (Domain 154)",
+    },
 }
 
 
 def vocabulary_for_os(os_name: str) -> Dict[str, str]:
-    """Return the canonical UI vocabulary dictionary for ``os_name`` ('linux' or 'windows')."""
-    key = "linux" if str(os_name).lower().startswith("linux") else "windows"
+    """Return the canonical UI vocabulary dictionary for ``os_name`` ('windows', 'linux', or 'darwin')."""
+    low = str(os_name or "").strip().lower()
+    if low.startswith("linux"):
+        key = "linux"
+    elif low.startswith("darwin") or low.startswith("mac"):
+        key = "darwin"
+    else:
+        key = "windows"
     return dict(OS_VOCABULARY[key])
 
 
@@ -598,16 +613,38 @@ _MODELLED_RULE_INPUTS: Dict[str, str] = {
 
 def evaluate_pmie_rules(snapshot: Dict) -> List[Dict]:
     """
-    Evaluates the production windows.pmie alerting rules against the current telemetry
+    Evaluates the production pmie alerting rules against the current telemetry
     snapshot, returning rule status, expression, PCP metrics used, and fired state. Every rule
     carries ``modelled``: True when its input is synthesized here (PSI-01..04 where PSI is
     modelled), and then its value and message say so.
     """
+    if str((snapshot.get("platform") or {}).get("telemetry_source") or "") == "pmcd_unreachable":
+        return []
+
     cpu = snapshot["cpu"]
     mem = snapshot["memory"]
     disk = snapshot["disk"]
     net = snapshot["network"]
+    if str((snapshot.get("platform") or {}).get("telemetry_source") or "") == "pmcd_unreachable":
+        unk = {
+            "level": "unknown",
+            "label": "UNREACHABLE",
+            "fg": "#94a3b8",
+            "bg": "#1e293b",
+            "border": "#475569",
+        }
+        return {k: dict(unk) for k in ("cpu", "memory", "disk", "network", "psi")}
+
     psi = snapshot["psi"]
+
+    cpu_total = float(cpu.get("total_pct") or 0.0)
+    cpu_dpc = float(cpu.get("dpc_pct") or 0.0)
+    cpu_intr = float(cpu.get("intr_pct") or 0.0)
+    mem_used_pct = float(mem.get("used_pct") or 0.0)
+    mem_avail_gb = mem.get("avail_gb") if mem.get("avail_gb") is not None else 0.0
+    mem_commit_pct = float(mem.get("commit_pct") or 0.0)
+    mem_commit_gb = mem.get("commit_gb") if mem.get("commit_gb") is not None else 0.0
+    mem_commit_lim_gb = mem.get("commit_limit_gb") if mem.get("commit_limit_gb") is not None else 0.0
 
     max_vol_pct = max((v["pct"] for v in disk["volumes"]), default=None)
     close_wait = net["state_counts"].get("CLOSE-WAIT", 0)
@@ -667,9 +704,9 @@ def evaluate_pmie_rules(snapshot: Dict) -> List[Dict]:
             "Subsystem": "cpu",
             "metric": "kernel.all.cpu.util.total",
             "expr": "kernel.all.cpu.util.total > 90 && kernel.all.runnable > 2 * hinv.ncpu",
-            "value": f"{cpu['total_pct']:.1f}%",
-            "fired": cpu["total_pct"] > 90.0,
-            "message": f"Host CPU utilization saturated ({cpu['total_pct']:.1f}%)",
+            "value": f"{cpu_total:.1f}%",
+            "fired": cpu_total > 90.0,
+            "message": f"Host CPU utilization saturated ({cpu_total:.1f}%)",
         },
         {
             "id": "CPU-02",
@@ -678,9 +715,9 @@ def evaluate_pmie_rules(snapshot: Dict) -> List[Dict]:
             "Subsystem": "cpu",
             "metric": "kernel.all.cpu.dpc",
             "expr": "(kernel.all.cpu.util.dpc + kernel.all.cpu.util.intr) > 15",
-            "value": f"{cpu['dpc_pct'] + cpu['intr_pct']:.2f}%",
-            "fired": (cpu["dpc_pct"] + cpu["intr_pct"]) > 15.0,
-            "message": f"Elevated kernel DPC + ISR interrupt overhead ({cpu['dpc_pct'] + cpu['intr_pct']:.2f}%)",
+            "value": f"{cpu_dpc + cpu_intr:.2f}%",
+            "fired": (cpu_dpc + cpu_intr) > 15.0,
+            "message": f"Elevated kernel DPC + ISR interrupt overhead ({cpu_dpc + cpu_intr:.2f}%)",
         },
         {
             "id": "MEM-01",
@@ -689,20 +726,20 @@ def evaluate_pmie_rules(snapshot: Dict) -> List[Dict]:
             "Subsystem": "memory",
             "metric": "mem.util.available",
             "expr": "(mem.util.available / mem.physmem) * 100 < 5",
-            "value": f"{100.0 - mem['used_pct']:.1f}% avail ({mem['avail_gb']} GB)",
-            "fired": (100.0 - mem["used_pct"]) < 5.0,
-            "message": f"Available physical RAM critically low ({mem['avail_gb']} GB free)",
+            "value": f"{100.0 - mem_used_pct:.1f}% avail ({mem_avail_gb} GB)",
+            "fired": (100.0 - mem_used_pct) < 5.0,
+            "message": f"Available physical RAM critically low ({mem_avail_gb} GB free)",
         },
         {
             "id": "MEM-02",
             "name": "mem_commit_exhausted",
-            "severity": "WARN" if mem["commit_pct"] < 92.0 else "CRIT",
+            "severity": "WARN" if mem_commit_pct < 92.0 else "CRIT",
             "Subsystem": "memory",
             "metric": "mem.util.commit_pct",
             "expr": "mem.util.commit_pct > 85",
-            "value": f"{mem['commit_pct']:.1f}% ({mem['commit_gb']}/{mem['commit_limit_gb']} GB)",
-            "fired": mem["commit_pct"] > 85.0,
-            "message": f"Windows Commit Charge high ({mem['commit_pct']:.1f}% of commit limit)",
+            "value": f"{mem_commit_pct:.1f}% ({mem_commit_gb}/{mem_commit_lim_gb} GB)",
+            "fired": mem_commit_pct > 85.0,
+            "message": f"Windows Commit Charge high ({mem_commit_pct:.1f}% of commit limit)",
         },
         {
             "id": "FS-01",
@@ -745,6 +782,8 @@ def evaluate_pmie_rules(snapshot: Dict) -> List[Dict]:
     rules.extend(_platform_rules(snapshot))
     if _is_linux(snapshot):
         _apply_linux_rule_wording(rules, snapshot)
+    elif _is_darwin(snapshot):
+        rules = _apply_darwin_rule_wording(rules, snapshot)
     for rule in rules:
         key = _MODELLED_RULE_INPUTS.get(rule["id"])
         rule["modelled"] = key is not None and is_modelled(snapshot, key)
@@ -757,10 +796,37 @@ def evaluate_pmie_rules(snapshot: Dict) -> List[Dict]:
     return rules
 
 
-
 def _is_linux(snapshot: Dict) -> bool:
     """True when the snapshot came from the Linux backend (no platform block means Windows)."""
     return snapshot.get("platform", {}).get("os") == "linux"
+
+
+def _is_darwin(snapshot: Dict) -> bool:
+    """True when the snapshot came from a macOS / Darwin target."""
+    os_name = str(snapshot.get("platform", {}).get("os") or "").strip().lower()
+    return os_name.startswith("darwin") or os_name.startswith("mac")
+
+
+def _apply_darwin_rule_wording(rules: List[Dict], snapshot: Dict) -> List[Dict]:
+    """Adapt shared rules to macOS/Darwin semantics (skip Mach-N/A CPU-02 & Windows MEM-02)."""
+    max_vol_pct = max((v["pct"] for v in snapshot["disk"]["volumes"]), default=None)
+    out: List[Dict] = []
+    for rule in rules:
+        rid = rule["id"]
+        if rid in ("CPU-02", "MEM-02", "PSI-04"):
+            continue
+        if rid == "FS-01":
+            rule = dict(rule)
+            rule["message"] = (
+                f"Mounted APFS/HFS+ volume >={FS_FULL_PCT:g}% full ({max_vol_pct:.1f}%)"
+                if max_vol_pct is not None
+                else "Mounted APFS/HFS+ volume fullness not measured (no local volume)"
+            )
+        elif rid == "PSI-02":
+            rule = dict(rule)
+            rule["expr"] = "darwin.pressure.memory.full > 10 || mem.pressure.level >= 4"
+        out.append(rule)
+    return out
 
 
 def _apply_linux_rule_wording(rules: List[Dict], snapshot: Dict) -> None:
@@ -771,6 +837,16 @@ def _apply_linux_rule_wording(rules: List[Dict], snapshot: Dict) -> None:
     """
     cpu = snapshot["cpu"]
     mem = snapshot["memory"]
+    if str((snapshot.get("platform") or {}).get("telemetry_source") or "") == "pmcd_unreachable":
+        unk = {
+            "level": "unknown",
+            "label": "UNREACHABLE",
+            "fg": "#94a3b8",
+            "bg": "#1e293b",
+            "border": "#475569",
+        }
+        return {k: dict(unk) for k in ("cpu", "memory", "disk", "network", "psi")}
+
     psi = snapshot["psi"]
     irq_total = cpu["dpc_pct"] + cpu["intr_pct"]
     backing = "Committed_AS / CommitLimit" if mem.get("overcommit_mode") == 2 else "RAM+swap backing pressure"
@@ -828,14 +904,88 @@ FAST_CLOCKSOURCES = frozenset(
 def _platform_rules(snapshot: Dict) -> List[Dict]:
     """OS-specific rules appended after the shared ones.
 
-    Windows keeps its kernel timer-resolution rule. Linux has no per-process timer
-    resolution knob (hrtimers give ~1ns resolution everywhere), so a literal port would
-    fire permanently; it gets the two kernel timekeeping/scheduling signals that do
-    matter on Linux hosts instead: a degraded clocksource and hypervisor CPU steal.
+    Windows keeps its kernel timer-resolution rule. Linux gets clocksource + hypervisor CPU
+    steal. macOS/Darwin gets XNU memory pressure, VM compressor thrashing, thermal pressure,
+    open-file exhaustion, and an informational TCP_STATS_GATED advisory.
     A snapshot without a ``platform`` block is treated as Windows (historic behaviour).
     """
     cpu = snapshot["cpu"]
-    if snapshot.get("platform", {}).get("os") != "linux":
+    os_name = str(snapshot.get("platform", {}).get("os") or "windows").strip().lower()
+    if os_name.startswith("darwin") or os_name.startswith("mac"):
+        mem = snapshot["memory"]
+        quirks = list((snapshot.get("platform") or {}).get("quirks") or [])
+        mem_pl = mem.get("pressure_level")
+        mem_ps = mem.get("pressure_state") or ("normal" if mem_pl in (None, 1) else ("warn" if mem_pl == 2 else "critical"))
+        thrash = int(mem.get("compressor_thrashing") or 0)
+        therm_pl = cpu.get("thermal_pressure_level")
+        therm_ps = cpu.get("thermal_pressure_state") or (
+            "nominal" if therm_pl in (None, 0) else ("moderate" if therm_pl == 1 else ("heavy" if therm_pl == 2 else "critical"))
+        )
+        fd_pct = float(mem.get("handles_pct") or 0.0)
+        tcp_gated = "TCP_STATS_GATED" in quirks
+        return [
+            {
+                "id": "MAC-MEM-01",
+                "name": "darwin_memory_pressure",
+                "severity": "CRIT" if (mem_pl is not None and mem_pl >= 4) else "WARN",
+                "Subsystem": "memory",
+                "metric": "mem.pressure.level",
+                "expr": "mem.pressure.level >= 2 (WARN) || mem.pressure.level >= 4 (CRIT)",
+                "value": f"level={mem_pl} ({mem_ps})" if mem_pl is not None else "not measured",
+                "fired": bool(mem_pl is not None and mem_pl >= 2),
+                "message": f"XNU kernel memory pressure {mem_ps} (level={mem_pl})",
+            },
+            {
+                "id": "MAC-MEM-02",
+                "name": "darwin_compressor_thrashing",
+                "severity": "CRIT",
+                "Subsystem": "memory",
+                "metric": "mem.compressor.thrashing_detected",
+                "expr": "delta(mem.compressor.thrashing_detected) > 0",
+                "value": f"+{thrash} events",
+                "fired": thrash > 0,
+                "message": f"XNU VM compressor thrashing detected (+{thrash} events this interval)",
+            },
+            {
+                "id": "MAC-THERM-01",
+                "name": "darwin_thermal_pressure",
+                "severity": "CRIT" if (therm_pl is not None and therm_pl >= 3) else "WARN",
+                "Subsystem": "cpu",
+                "metric": "thermal.pressure.level",
+                "expr": "thermal.pressure.level >= 2 (WARN) || thermal.pressure.level >= 3 (CRIT)",
+                "value": f"level={therm_pl} ({therm_ps})" if therm_pl is not None else "not measured",
+                "fired": bool(therm_pl is not None and therm_pl >= 2),
+                "message": f"macOS thermal pressure {therm_ps} (level={therm_pl}, DVFS throttling active)",
+            },
+            {
+                "id": "MAC-FD-01",
+                "name": "darwin_open_files_exhaustion",
+                "severity": "CRIT" if fd_pct >= 90.0 else "WARN",
+                "Subsystem": "memory",
+                "metric": "vfs.files.count",
+                "expr": "100 * vfs.files.count / vfs.files.max >= 80",
+                "value": f"{fd_pct:.1f}% ({mem.get('handles', 0)}/{mem.get('handles_max') or '?'})",
+                "fired": fd_pct >= 80.0,
+                "message": f"System-wide open file descriptors elevated ({fd_pct:.1f}% of vfs.files.max)",
+            },
+            {
+                "id": "MAC-TCP-GATED",
+                "name": "darwin_tcp_stats_gated",
+                "severity": "INFO",
+                "Subsystem": "network",
+                "metric": "network.tcp.outsegs",
+                "expr": "net.inet.tcp.disable_access_to_stats == 1",
+                "value": "gated (sysctl=1)" if tcp_gated else "accessible",
+                "fired": tcp_gated,
+                "message": (
+                    "macOS privacy gate active (net.inet.tcp.disable_access_to_stats=1); TCP retrans% unmeasured (advisory)"
+                    if tcp_gated
+                    else "macOS aggregate TCP statistics accessible"
+                ),
+            },
+        ]
+    if not os_name.startswith("linux"):
+        timer_ms = cpu.get("timer_ms")
         win_rules = [
             {
                 "id": "WIN-TIMER",
@@ -844,9 +994,9 @@ def _platform_rules(snapshot: Dict) -> List[Dict]:
                 "Subsystem": "cpu",
                 "metric": "kernel.windows.timer.current_ms",
                 "expr": "kernel.windows.timer.current_100ns <= 20000",
-                "value": f"{cpu['timer_ms']} ms",
-                "fired": cpu["timer_ms"] <= 2.0,
-                "message": f"High-frequency Windows kernel timer tick active ({cpu['timer_ms']} ms)",
+                "value": f"{timer_ms} ms" if timer_ms is not None else "not measured",
+                "fired": bool(timer_ms is not None and timer_ms <= 2.0),
+                "message": f"High-frequency Windows kernel timer tick active ({timer_ms} ms)",
             }
         ]
         if "storage_ext" in snapshot:
@@ -971,6 +1121,16 @@ def compute_psi_impact_themes(snapshot: Dict) -> Dict[str, Dict[str, str]]:
     drives (cpu, memory, disk, psi) starts "MODEL ", so no badge reads as a measured stall. The
     network theme takes no PSI input and keeps its label.
     """
+    if str((snapshot.get("platform") or {}).get("telemetry_source") or "") == "pmcd_unreachable":
+        unk = {
+            "level": "unknown",
+            "label": "UNREACHABLE",
+            "fg": "#94a3b8",
+            "bg": "#1e293b",
+            "border": "#475569",
+        }
+        return {k: dict(unk) for k in ("cpu", "memory", "disk", "network", "psi")}
+
     psi = snapshot["psi"]
     mem = snapshot["memory"]
 
@@ -1006,20 +1166,22 @@ def compute_psi_impact_themes(snapshot: Dict) -> Dict[str, Dict[str, str]]:
     io_some = psi["io.some"][0]
     io_full = psi["io.full"][0]
 
+    cpu_total = float(snapshot["cpu"].get("total_pct") or 0.0)
+    mem_commit = float(mem.get("commit_pct") or 0.0)
     themes = {
-        "cpu": _classify(cpu_some, cpu_full, extra_warn=snapshot["cpu"]["total_pct"] > 80.0),
+        "cpu": _classify(cpu_some, cpu_full, extra_warn=cpu_total > 80.0),
         "memory": _classify(
             mem_some,
             mem_full,
-            extra_warn=mem["commit_pct"] > 80.0,
-            extra_crit=mem["commit_pct"] > 92.0,
+            extra_warn=mem_commit > 80.0,
+            extra_crit=mem_commit > 92.0,
         ),
         "disk": _classify(io_some, io_full),
         "network": _classify(0.0, 0.0, extra_warn=snapshot["network"]["state_counts"].get("CLOSE-WAIT", 0) > 15),
         "psi": _classify(
             max(cpu_some, mem_some, io_some),
             max(cpu_full, mem_full, io_full),
-            extra_warn=mem["commit_pct"] > 80.0,
+            extra_warn=mem_commit > 80.0,
         ),
     }
     if is_modelled(snapshot, "psi"):
@@ -1192,10 +1354,46 @@ def evaluate_sli_sample(snapshot: Dict) -> List[Dict]:
     Each SLI's ``good`` is True, False, or None when an input it needs was not measured in
     this sample (see :func:`verdict`); the collector folds samples into minutes.
     """
+    if str((snapshot.get("platform") or {}).get("telemetry_source") or "") == "pmcd_unreachable":
+        return [
+            {
+                "id": sid,
+                "name": sname,
+                "lens": slens,
+                "objective_pct": 99.5,
+                "metric": "pmcd reachable",
+                "good": None,
+                "detail": "UNKNOWN — target pmcd unreachable",
+                "compliance_pct": None,
+            }
+            for sid, sname, slens in (
+                ("SLI-A1", "Collector Process & Endpoint Availability", "Availability"),
+                ("SLI-A2", "Telemetry Freshness & Collection Latency", "Availability"),
+                ("SLI-A3", "Observer Footprint & Overhead Budget", "Availability"),
+                ("SLI-A4", "Host Compute & Scheduler Responsiveness", "Availability"),
+                ("SLI-A5", "Memory & Backing-Store Headroom", "Availability"),
+                ("SLI-A6", "Storage Latency & Capacity Headroom", "Availability"),
+                ("SLI-A7", "Network Interface & Transport Resilience", "Availability"),
+                ("SLI-B1", "Core Telemetry Domain Completeness", "Intent"),
+                ("SLI-B2", "Same-Minute Culprit Attribution Fidelity", "Intent"),
+                ("SLI-B3", "Telemetry Provenance Contract Fidelity", "Intent"),
+            )
+        ]
+
     cpu = snapshot["cpu"]
     mem = snapshot["memory"]
     disk = snapshot["disk"]
     net = snapshot["network"]
+    if str((snapshot.get("platform") or {}).get("telemetry_source") or "") == "pmcd_unreachable":
+        unk = {
+            "level": "unknown",
+            "label": "UNREACHABLE",
+            "fg": "#94a3b8",
+            "bg": "#1e293b",
+            "border": "#475569",
+        }
+        return {k: dict(unk) for k in ("cpu", "memory", "disk", "network", "psi")}
+
     psi = snapshot["psi"]
     procs = snapshot["processes"]
     rules = snapshot.get("pmie_rules", [])
@@ -1207,8 +1405,11 @@ def evaluate_sli_sample(snapshot: Dict) -> List[Dict]:
     nics_up: Verdict = all(i.get("up", True) for i in net["interfaces"]) if net["interfaces"] else None
 
     # Domain completeness (SLI-B1): every measured domain (6, or 5 where PSI is synthesized)
-    dom_cpu_ok = len(cpu.get("cores", [])) > 0 and cpu.get("timer_ms", 0) > 0
-    dom_mem_ok = mem.get("total_gb", 0) > 0 and mem.get("commit_limit_gb", 0) > 0
+    os_name = str(snapshot.get("platform", {}).get("os") or "windows").strip().lower()
+    is_win = os_name == "windows"
+    is_mac = os_name.startswith("darwin") or os_name.startswith("mac")
+    dom_cpu_ok = len(cpu.get("cores", [])) > 0 and ((cpu.get("timer_ms") or 0) > 0 if is_win else True)
+    dom_mem_ok = (mem.get("total_gb") or 0) > 0 and (mem.get("commit_limit_gb") or 0) > 0
     # A synthesized PSI domain is not coverage: SLI-B1 then counts the 5 measured domains.
     psi_measured = _source_judged(snapshot, "psi")
     dom_psi_ok = all(k in psi and len(psi[k]) == 3 for k in ("cpu.some", "memory.some", "memory.full", "io.some", "io.full", "irq.full"))
@@ -1221,7 +1422,11 @@ def evaluate_sli_sample(snapshot: Dict) -> List[Dict]:
     socket_table_src = str(provenance.get("network.sockets", ""))
     socket_table_failed = socket_table_src.startswith("unavailable")
     retrans_ok, transport_text = _transport_terms(snapshot, socket_source_failed)
-    dom_proc_ok = len(procs.get("top_cpu", [])) > 0 and mem.get("handles", 0) > 0
+    dom_proc_ok = (
+        ((mem.get("handles") or 0) > 0 and (mem.get("processes") or 0) > 0)
+        if is_mac
+        else (len(procs.get("top_cpu", [])) > 0 and (mem.get("handles") or 0) > 0)
+    )
     measured_domains = [dom_cpu_ok, dom_mem_ok, dom_disk_ok, dom_net_ok, dom_proc_ok] + ([dom_psi_ok] if psi_measured else [])
     domains_active = sum(measured_domains)
     domains_total = len(measured_domains)
@@ -1422,15 +1627,169 @@ def evaluate_sli_sample(snapshot: Dict) -> List[Dict]:
     ]
     if _is_linux(snapshot):
         _apply_linux_sli_semantics(raw_slis, snapshot)
-    if str((snapshot.get("platform") or {}).get("telemetry_source") or "") == "pmcd_unreachable":
-        for s in raw_slis:
-            s["good"] = None
-            s["detail"] = "UNKNOWN — target pmcd unreachable"
+    elif _is_darwin(snapshot):
+        _apply_darwin_sli_semantics(raw_slis, snapshot)
     for s in raw_slis:
         # Filled by the collector from this SLI's good/bad minute history; a single sample
         # carries no compliance of its own.
         s["compliance_pct"] = None
     return raw_slis
+
+
+def _apply_darwin_sli_semantics(slis: List[Dict], snapshot: Dict) -> None:
+    """macOS / Darwin 3-state SLI evaluation contract (Section 7.3)."""
+    cpu = snapshot["cpu"]
+    mem = snapshot["memory"]
+    disk = snapshot["disk"]
+    net = snapshot["network"]
+    procs = snapshot["processes"]
+    quirks = set((snapshot.get("platform") or {}).get("quirks") or [])
+    by_id = {s["id"]: s for s in slis}
+
+    # SLI-A4 (CPU & Thermal)
+    core_p99 = cpu.get("core_p99_pct")
+    runq = float(cpu.get("runq_per_core") or 0.0)
+    therm_lvl = cpu.get("thermal_pressure_level")
+    a4_good: Verdict = (
+        None
+        if core_p99 is None
+        else (
+            float(core_p99) < 95.0
+            and runq < 2.0
+            and (therm_lvl is None or int(therm_lvl) < 3)
+        )
+    )
+    by_id["SLI-A4"].update(
+        name="Host Compute & Thermal Headroom",
+        metric="core_p99 < 95% && runq/core < 2.0 && thermal.pressure.level < 3",
+        good=a4_good,
+        detail=(
+            f"core P99 {core_p99:.1f}% (<95%), runq/core {runq:.2f} (<2.0), "
+            f"thermal level {therm_lvl if therm_lvl is not None else 'n/a'} (<3)"
+            if core_p99 is not None
+            else "CPU metrics not measured"
+        ),
+    )
+
+    # SLI-A5 (Memory, Compressor & Open Files)
+    pl = mem.get("pressure_level")
+    avail_pct = mem.get("avail_pct")
+    if avail_pct is None and mem.get("used_pct") is not None:
+        avail_pct = round(100.0 - float(mem["used_pct"]), 1)
+    thrash = int(mem.get("compressor_thrashing") or 0)
+    handles_pct = mem.get("handles_pct")
+    mem_pressure_ok: Verdict = (
+        (int(pl) < 4)
+        if pl is not None
+        else ((float(avail_pct) >= 5.0) if avail_pct is not None else None)
+    )
+    fd_ok = (float(handles_pct) < 80.0) if handles_pct is not None else True
+    a5_good = verdict(mem_pressure_ok, thrash == 0, fd_ok)
+    by_id["SLI-A5"].update(
+        name="Memory, Compressor & Open-File Headroom",
+        metric="mem.pressure.level < 4 && delta(thrashing) == 0 && vfs.files < 80%",
+        good=a5_good,
+        detail=(
+            f"XNU pressure level {pl if pl is not None else 'n/a'} (<4), "
+            f"compressor thrashing +{thrash}, open files {handles_pct if handles_pct is not None else 0:.1f}% (<80%)"
+        ),
+    )
+
+    # SLI-A6 (Storage APFS Capacity & IOKit Await)
+    max_vol_pct = max((v["pct"] for v in disk.get("volumes") or []), default=None)
+    await_ms = disk.get("await_ms")
+    if await_ms is None and (disk.get("read_await_ms") is not None or disk.get("write_await_ms") is not None):
+        await_ms = max(float(disk.get("read_await_ms") or 0.0), float(disk.get("write_await_ms") or 0.0))
+    iops = float(disk.get("iops") or 0.0)
+    vol_ok: Verdict = (max_vol_pct < FS_FULL_PCT) if max_vol_pct is not None else None
+    lat_ok: Verdict = (float(await_ms) < 50.0) if (await_ms is not None and iops >= 10.0) else (None if (await_ms is None and iops >= 10.0) else True)
+    a6_good = verdict(vol_ok, lat_ok)
+    by_id["SLI-A6"].update(
+        name="Storage Latency & APFS Capacity Headroom",
+        metric="APFS filesys.full < 90% && darwin.disk.all.await < 50ms (at >=10 IOPS)",
+        good=a6_good,
+        detail=(
+            f"APFS max {max_vol_pct:.1f}% (<90%), disk await {await_ms:.1f}ms at {iops:.0f} IOPS (<50ms)"
+            if (max_vol_pct is not None and await_ms is not None)
+            else ("APFS volume fullness not measured" if max_vol_pct is None else f"APFS max {max_vol_pct:.1f}% (<90%), disk await not measured")
+        ),
+    )
+
+    # SLI-A7 (Network: active NICs, TCP retrans OR darwin_sockets backoff, CLOSE-WAIT)
+    nics = net.get("interfaces") or []
+    nics_up: Verdict = all(i.get("up", True) for i in nics) if nics else None
+    retrans_pct = net.get("retrans_pct")
+    out_rate = net.get("out_segs_per_s")
+    darwin_sockets_active = bool(net.get("darwin_sockets_active"))
+    backoff_sockets = int(net.get("backoff_sockets") or 0)
+    close_wait = int((net.get("state_counts") or {}).get("CLOSE-WAIT", 0))
+    if retrans_pct is not None:
+        if out_rate is not None and float(out_rate) <= RETRANS_FLOOR_SEGS_PER_S:
+            transport_ok: Verdict = True
+            transport_desc = f"TCP retrans {float(retrans_pct):.2f}% at {float(out_rate):.0f} segs/s (judged above 50 segs/s)"
+        else:
+            transport_ok = float(retrans_pct) < 2.0
+            transport_desc = f"TCP retrans {float(retrans_pct):.2f}% (<2%)"
+    elif darwin_sockets_active:
+        transport_ok = backoff_sockets == 0
+        transport_desc = f"darwin_sockets backoff={backoff_sockets} (==0)"
+    else:
+        transport_ok = None
+        transport_desc = "TCP stats gated (unjudged until darwin_sockets or sysctl opt-in)"
+    a7_good = verdict(nics_up, transport_ok, close_wait <= 50)
+    by_id["SLI-A7"].update(
+        name="Network Interface & Transport Resilience",
+        metric="active en* up && (retrans < 2% || backoff == 0) && CLOSE-WAIT <= 50",
+        good=a7_good,
+        detail=f"active NICs {'up' if nics_up else ('none' if nics_up is None else 'DOWN')}, {transport_desc}, CLOSE-WAIT {close_wait} (<=50)",
+    )
+
+    # SLI-B2 (Culprit Attribution)
+    proc_auth_degraded = "PROC_AUTH_DEGRADED" in quirks
+    top_cpu = procs.get("top_cpu") or []
+    top_mem = procs.get("top_mem") or []
+    procs_ok = (not proc_auth_degraded) and len(top_cpu) > 0 and len(top_mem) > 0 and (top_cpu[0].get("pid", 0) > 0)
+    summary = net.get("attribution") or {"sockets": 0, "hidden": 0, "unowned": 0, "unattributed": 0}
+    if darwin_sockets_active:
+        sock_ok: Verdict = (
+            None
+            if summary["sockets"] and (summary.get("hidden", 0) + summary.get("unowned", 0) == summary["sockets"])
+            else (summary.get("unattributed", 0) == 0)
+        )
+        b2_good: Verdict = verdict(procs_ok, sock_ok)
+    else:
+        # Stock 7.1.x without darwin_sockets: honest UNJUDGED unless proc attribution itself failed
+        b2_good = False if proc_auth_degraded else None
+    by_id["SLI-B2"].update(
+        good=b2_good,
+        detail=(
+            "PROC_AUTH_DEGRADED: pmdadarwin_proc lacks permission to inspect processes"
+            if proc_auth_degraded
+            else (
+                f"Processes attributed ({len(top_cpu)} top CPU), darwin_sockets attribution "
+                f"({summary.get('sockets', 0)} sockets, {summary.get('unowned', 0)} kernel-unowned)"
+                if darwin_sockets_active
+                else f"Processes attributed ({len(top_cpu)} top CPU); per-socket attribution awaiting darwin_sockets (Domain 154)"
+            )
+        ),
+    )
+
+    # SLI-B3 (Provenance Contract Fidelity)
+    if proc_auth_degraded:
+        b3_good: Verdict = False
+        b3_detail = "pmdadarwin_proc authorization degraded (PROC_AUTH_DEGRADED)"
+    elif darwin_sockets_active:
+        b3_good = True
+        b3_detail = "PCP Domain 78 (darwin) + Domain 3 (darwin_proc) + Domain 154 (darwin_sockets) contract satisfied"
+    else:
+        b3_good = None
+        b3_detail = "UNJUDGED — darwin_sockets (Domain 154) not installed on stock PCP 7.1.x"
+    by_id["SLI-B3"].update(
+        name="Darwin PMDA & pcblist_n Contract Fidelity",
+        metric="pmdadarwin + pmdadarwin_proc authorized && darwin_sockets active",
+        good=b3_good,
+        detail=b3_detail,
+    )
 
 
 def _apply_linux_sli_semantics(slis: List[Dict], snapshot: Dict) -> None:
@@ -1444,6 +1803,16 @@ def _apply_linux_sli_semantics(slis: List[Dict], snapshot: Dict) -> None:
     """
     cpu = snapshot["cpu"]
     mem = snapshot["memory"]
+    if str((snapshot.get("platform") or {}).get("telemetry_source") or "") == "pmcd_unreachable":
+        unk = {
+            "level": "unknown",
+            "label": "UNREACHABLE",
+            "fg": "#94a3b8",
+            "bg": "#1e293b",
+            "border": "#475569",
+        }
+        return {k: dict(unk) for k in ("cpu", "memory", "disk", "network", "psi")}
+
     psi = snapshot["psi"]
     elevated = bool(snapshot.get("platform", {}).get("elevated"))
     irq_total = cpu["dpc_pct"] + cpu["intr_pct"]
@@ -1451,7 +1820,7 @@ def _apply_linux_sli_semantics(slis: List[Dict], snapshot: Dict) -> None:
     a5_good = verdict(
         mem["commit_pct"] < 92.0,
         _psi_term(snapshot, "psi", psi["memory.full"][0] <= 10.0),
-        mem.get("handles_pct", 0.0) < 80.0,
+        (mem.get("handles_pct") is None or float(mem["handles_pct"]) < 80.0),
     )
     by_id = {s["id"]: s for s in slis}
     steal = float(cpu.get("steal_pct", 0.0))
@@ -1662,15 +2031,146 @@ LINUX_CATALOG_EXCLUDED = frozenset(
 )
 
 
-def metric_catalog_for(os_name: str, overcommit_mode: int = 0) -> Dict[str, Dict[str, str]]:
-    """Return the tooltip catalog for ``os_name`` ('windows' or 'linux').
+DARWIN_CATALOG_OVERRIDES: Dict[str, Dict[str, str]] = {
+    "kernel.all.cpu.util.total": {
+        "pmid": "511.0.x (darwin.conf derived)",
+        "type": "DOUBLE",
+        "sem": "PM_SEM_INSTANT",
+        "units": "% (0..100)",
+        "oneline": "Total macOS host CPU utilization across all logical cores",
+        "helptext": "Derived from pmdadarwin (Domain 78) kernel.all.cpu.{user,nice,sys} tick rates divided by hinv.ncpu.",
+    },
+    "kernel.all.cpu.user": {
+        "pmid": "78.6.42 (DARWIN:6:42)",
+        "type": "U64",
+        "sem": "PM_SEM_COUNTER",
+        "units": "millisec",
+        "oneline": "Cumulative user-mode CPU time from Mach host_statistics(HOST_CPU_LOAD_INFO)",
+        "helptext": "Exported by pmdadarwin (Domain 78) from Mach CPU_STATE_USER ticks converted to milliseconds.",
+    },
+    "kernel.all.cpu.sys": {
+        "pmid": "78.6.44 (DARWIN:6:44)",
+        "type": "U64",
+        "sem": "PM_SEM_COUNTER",
+        "units": "millisec",
+        "oneline": "Cumulative kernel-mode CPU time from Mach host_statistics(HOST_CPU_LOAD_INFO)",
+        "helptext": "Exported by pmdadarwin (Domain 78) from Mach CPU_STATE_SYSTEM ticks converted to milliseconds.",
+    },
+    "kernel.all.cpu.dpc": {
+        "pmid": "78.25.11 (thermal.pressure.level)",
+        "type": "U32",
+        "sem": "PM_SEM_INSTANT",
+        "units": "level (0..4)",
+        "oneline": "macOS Thermal / Kernel Pressure (Mach does not export separate IRQ/DPC CPU ticks)",
+        "helptext": "Mach host_statistics() folds interrupt time into kernel.all.cpu.sys; macOS surfaces thermal DVFS pressure via thermal.pressure.level instead.",
+    },
+    "kernel.all.load": {
+        "pmid": "78.3.30 (DARWIN:3:30)",
+        "type": "FLOAT",
+        "sem": "PM_SEM_INSTANT",
+        "units": "none",
+        "oneline": "macOS 1-, 5-, and 15-minute run-queue load averages (vm.loadavg)",
+        "helptext": "Exported by pmdadarwin (Domain 78, indom 78.0) from BSD getloadavg().",
+    },
+    "mem.util.available": {
+        "pmid": "511.0.x (darwin.conf derived)",
+        "type": "DOUBLE",
+        "sem": "PM_SEM_INSTANT",
+        "units": "Kbyte",
+        "oneline": "Reclaimable + free physical RAM on macOS (XNU Jetsam headroom / free + inactive)",
+        "helptext": "Derived from pmdadarwin mem.physmem * mem.pressure.available / 100 (falling back to mem.util.free + mem.util.inactive).",
+    },
+    "mem.util.commit_pct": {
+        "pmid": "78.1.x (VM Swap + Compressor)",
+        "type": "DOUBLE",
+        "sem": "PM_SEM_INSTANT",
+        "units": "% (0..100)",
+        "oneline": "macOS VM Swap + Compressor backing pressure (% of physical RAM + swap)",
+        "helptext": "Computed from (used_ram + swap.used) / (hinv.physmem + swap.length) * 100 alongside XNU mem.pressure.level.",
+    },
+    "mem.pool.nonpaged_bytes": {
+        "pmid": "78.1.19 (mem.util.wired)",
+        "type": "U64",
+        "sem": "PM_SEM_INSTANT",
+        "units": "Kbyte",
+        "oneline": "XNU Wired RAM (kernel-pinned, non-pageable memory)",
+        "helptext": "Exported by pmdadarwin as mem.util.wired from vm_statistics64.wire_count.",
+    },
+    "mem.pool.paged_bytes": {
+        "pmid": "78.1.130 (mem.util.compressed)",
+        "type": "U64",
+        "sem": "PM_SEM_INSTANT",
+        "units": "Kbyte",
+        "oneline": "XNU Compressed RAM held in the in-memory VM compressor pool",
+        "helptext": "Exported by pmdadarwin as mem.util.compressed from vm_statistics64.compressor_page_count.",
+    },
+    "kernel.windows.objects.handles": {
+        "pmid": "78.12.135 (vfs.files.count)",
+        "type": "U32",
+        "sem": "PM_SEM_INSTANT",
+        "units": "none",
+        "oneline": "System-wide open file descriptors on macOS (kern.num_files)",
+        "helptext": "Exported by pmdadarwin as vfs.files.count against vfs.files.max (kern.maxfiles).",
+    },
+    "filesys.full": {
+        "pmid": "78.5.38 (DARWIN:5:38)",
+        "type": "DOUBLE",
+        "sem": "PM_SEM_INSTANT",
+        "units": "% (0..100)",
+        "oneline": "APFS / HFS+ filesystem capacity fullness (container-deduplicated)",
+        "helptext": "Exported by pmdadarwin from getfsstat() and deduplicated across shared APFS containers (/ and /System/Volumes/Data).",
+    },
+    "network.persocket.rtt": {
+        "pmid": "154.1.91 (DARWIN_SOCKETS:1:91)",
+        "type": "DOUBLE",
+        "sem": "PM_SEM_INSTANT",
+        "units": "millisec",
+        "oneline": "Per-socket TCP smoothed round-trip time from XNU net.inet.tcp.pcblist_n",
+        "helptext": "Exported by pmdadarwin_sockets (Domain 154) via a single sysctl(net.inet.tcp.pcblist_n) call (xtcpcb_n.t_srtt / 32.0).",
+    },
+    "network.persocket.state": {
+        "pmid": "154.1.1 (DARWIN_SOCKETS:1:1)",
+        "type": "STRING",
+        "sem": "PM_SEM_INSTANT",
+        "units": "none",
+        "oneline": "Per-socket TCP state from XNU net.inet.tcp.pcblist_n (Domain 154)",
+        "helptext": "Exported by pmdadarwin_sockets (Domain 154), or aggregated from pmdadarwin network.tcpconn.* on stock PCP 7.1.x.",
+    },
+    "network.persocket.process_name": {
+        "pmid": "154.1.7 (DARWIN_SOCKETS:1:7)",
+        "type": "U32",
+        "sem": "PM_SEM_INSTANT",
+        "units": "pid",
+        "oneline": "Owning process PID for each TCP socket from XNU xsocket_n.so_last_pid",
+        "helptext": "Resolved via pmdadarwin_proc (Domain 3); kernel/unowned sockets report pid=0.",
+    },
+}
 
-    Windows returns :data:`PCP_METRIC_CATALOG` itself. Linux returns the same keys (the UIs
-    look entries up by key) with pmdalinux metadata, minus :data:`LINUX_CATALOG_EXCLUDED`.
-    ``overcommit_mode`` (vm.overcommit_memory) names the memory-pressure metric: under
-    strict overcommit (2) it is the enforced Committed_AS / CommitLimit ratio.
+DARWIN_CATALOG_EXCLUDED: frozenset[str] = LINUX_CATALOG_EXCLUDED | frozenset(
+    {
+        "kernel.all.cpu.irq.soft",
+        "kernel.all.cpu.irq.hard",
+        "bpf.biolatency.p50_ms",
+        "bpf.biolatency.p99_ms",
+    }
+)
+
+
+def metric_catalog_for(os_name: str, overcommit_mode: int = 0) -> Dict[str, Dict[str, str]]:
+    """Return the tooltip catalog for ``os_name`` ('windows', 'linux', or 'darwin').
+
+    Windows returns :data:`PCP_METRIC_CATALOG` itself. Linux returns the same keys with
+    pmdalinux metadata minus :data:`LINUX_CATALOG_EXCLUDED`. Darwin/macOS returns the same
+    keys with pmdadarwin / darwin_proc / darwin_sockets metadata minus :data:`DARWIN_CATALOG_EXCLUDED`.
     """
-    if os_name != "linux":
+    low = str(os_name or "").strip().lower()
+    if low.startswith("darwin") or low.startswith("mac"):
+        return {
+            key: DARWIN_CATALOG_OVERRIDES.get(key, entry)
+            for key, entry in PCP_METRIC_CATALOG.items()
+            if key not in DARWIN_CATALOG_EXCLUDED
+        }
+    if not low.startswith("linux"):
         return PCP_METRIC_CATALOG
     catalog = {
         key: LINUX_CATALOG_OVERRIDES.get(key, entry)
@@ -1744,12 +2244,13 @@ def evaluate_holistic_verdict(
     if require_duration and effective_lens1 in ("Impaired", "Failing") and sustained_bad_minutes < 5:
         effective_lens1 = "Degraded"
 
-    # Compute Lens 6 (Observability Posture) from SLI-B1..B3 & PSI provenance
+    # Compute Lens 6 (Observability Posture) from SLI-B1..B3, PSI provenance & Darwin quirks
     psi_modelled = is_modelled(snap, "psi")
+    quirks = set((snap.get("platform") or {}).get("quirks") or [])
     b1_good = sli_by_id.get("SLI-B1")
     b2_good = sli_by_id.get("SLI-B2")
     b3_good = sli_by_id.get("SLI-B3")
-    if stale or b1_good is False:
+    if stale or b1_good is False or "PROC_AUTH_DEGRADED" in quirks:
         default_lens6 = "Blind"
     elif b2_good is not True or b3_good is not True or psi_modelled:
         default_lens6 = "Partial"
@@ -1822,7 +2323,7 @@ def evaluate_holistic_verdict(
                 mid_exposures.append("Config: Fragile")
             if lens5 == "Baseline":
                 mid_exposures.append("Security: Baseline")
-            if lens6 == "Partial":
+            if lens6 == "Partial" and not _is_darwin(snap):
                 mid_exposures.append("Observability: Partial")
             if mid_exposures:
                 verdict = "Watch"

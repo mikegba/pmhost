@@ -1,8 +1,8 @@
-# pmhost — Glanceable Windows System & Socket Telemetry
+# pmhost — Glanceable Tri-OS System & Socket Telemetry (Windows, Linux & macOS)
 
 ## Overview
 
-`pmhost` is a lightweight, high-density system monitor for Windows 10/11 inspired by the visual philosophy of glanceable menu-bar micro-widgets and click-to-expand diagnostic popovers—purpose-built from scratch for the Windows NT kernel and Performance Co-Pilot (PCP).
+`pmhost` is a lightweight, high-density system monitor for **Windows 10/11**, **Linux**, and **macOS (Apple Silicon & Intel)** inspired by the visual philosophy of glanceable menu-bar micro-widgets and click-to-expand diagnostic popovers—purpose-built for Performance Co-Pilot (PCP) `pmcd` / `pmproxy` PMAPI with native Windows and Linux fallbacks.
 
 > **Clean-Room Implementation:** `pmhost` is 100% original code written specifically for Windows (`ntdll`, `iphlpapi`, `psapi`, `powrprof`, `pdh`, and optional PCP `pmproxy` integration). It shares zero code with `exelban/stats`.
 
@@ -57,12 +57,39 @@ practice the slowest connection, so it measures the distance to one peer rather 
 To start the web server at boot as a systemd user service on Linux (including under WSL2), see
 [`deploy/linux/README.md`](deploy/linux/README.md). To start the web server automatically on Windows via Task Scheduler (and optionally start the PCP Windows services), see [`deploy/windows/README.md`](deploy/windows/README.md).
 
-For Grafana, `python grafana/generate_dashboard.py` also writes a Linux dashboard
-(`grafana/pcp_linux_host_and_socket_health_dashboard.json`) and Linux recording/alert rules
-(`grafana/pcp_linux_slo_recording_and_alert_rules.yml`). Both use pmdalinux metric names and were checked against
-a live pmproxy. The PMDAs they need and the Prometheus scrape config are covered in
-[`docs/LINUX_PORT.md`](docs/LINUX_PORT.md#grafana-on-linux). The Windows→Linux mapping, its reasoning and the open decisions are in
-[`docs/LINUX_PORT.md`](docs/LINUX_PORT.md).
+For Grafana, `python grafana/generate_dashboard.py` also writes Linux (`grafana/pcp_linux_host_and_socket_health_dashboard.json`, `grafana/pcp_linux_slo_recording_and_alert_rules.yml`) and macOS Darwin (`grafana/pcp_darwin_host_and_socket_health_dashboard.json`, `grafana/pcp_darwin_slo_recording_and_alert_rules.yml`) dashboards and SLO rules. The Windows→Linux mapping is in [`docs/LINUX_PORT.md`](docs/LINUX_PORT.md); the full macOS gap analysis and architecture design is in [`docs/designs/macos-full-support.md`](docs/designs/macos-full-support.md).
+
+---
+
+## Running on macOS (Darwin — Apple Silicon & Intel)
+
+On macOS, `pmhost` is strictly **`pmcd`-first** (`strict_pmcd=True`, zero local Mach `ctypes` fallback) so all metrics come from Performance Co-Pilot (`pmdadarwin` Domain 78, `pmdadarwin_proc` Domain 3, `darwin.conf` Domain 511 derived metrics, and optional `darwin_sockets` Domain 154 via `net.inet.tcp.pcblist_n`). If local `pmcd`/`pmproxy` is not running yet, both `/` and `/slo` render an actionable **Day-0 macOS Setup Card** with live retry countdown instead of fabricating zero metrics.
+
+### Clean-Clone macOS Build, Install & Run
+
+1. **Prerequisites (Python 3.12+ and PCP):**
+   ```bash
+   brew install python@3.12
+   # Install Performance Co-Pilot via official macOS .pkg/.dmg (https://pcp.io) or Homebrew:
+   brew install performancecopilot/performancecopilot/pcp-perf
+   ```
+2. **Clone & Install Loopback-Locked PCP + `launchd` Daemon (requires `sudo`):**
+   ```bash
+   git clone https://github.com/mikegba/pmhost.git
+   cd pmhost
+   sudo bash deploy/macos/install-macos.sh
+   ```
+   `install-macos.sh` automatically discovers `/etc/pcp.conf`, `/opt/homebrew/etc/pcp.conf`, or `/usr/local/etc/pcp.conf`; **loopback-locks BOTH `pmcd` and `pmproxy` (`-i 127.0.0.1`)**; installs `darwin.conf`, `darwin.pmlogger.conf`, and `darwin.pmie`; provisions `pmdajson` (`0640`, `pcp:pcp`) for Plane C Six-Lens posture export; and bootstraps `io.pcp.{pmcd,pmproxy,pmlogger,pmie}` plus `com.pmhost.agent` (`UserName=pcp`, `GroupName=pcp`).
+   > **Security note:** Apple's default `net.inet.tcp.disable_access_to_stats=1` is **never** lowered by default. Corporate Mac laptops rely on `darwin_sockets` (`pcblist_n`) or surface `MAC-TCP-GATED` as a non-penalizing `INFO` advisory. Dedicated CI/build servers with explicit InfoSec approval may opt in via `--enable-tcp-stats` (`deploy/macos/io.pmhost.tcpstats.plist`).
+3. **Manual On-Demand Run (Non-Admin, after `darwin.conf` is installed in `$PCP_VAR_DIR/config/derived/` and `pmproxy` is running):**
+   ```bash
+   python3.12 -m pmhost.web_server --host 127.0.0.1 --port 8765 --strict-pmcd
+   ```
+4. **Verify Health & Packaging:**
+   ```bash
+   bash deploy/macos/status-pcp-stack.sh
+   # Homebrew formula: Formula/pmhost.rb | MDM .pkg builder: bash packaging/macos/build-pkg.sh 0.4.0
+   ```
 
 ---
 
@@ -79,7 +106,7 @@ Both web apps include a **2-way header switcher** (`#nav-pill` $\leftrightarrow$
 - **Canonical URL Query State & `pmfleet` Deep-Link Handshake:** Hydrates `#select-window` (`30`, `60`, `120`, `300`, `600`, `900`, `1800`, `3600`), `#select-refresh` (`0`, `500`, `1000`, `2000`, `5000`, `10000`), and simulation source (`auto`, `pcp`, `sim:healthy`, `sim:cpu_bound`, `sim:memory_pressure`, `sim:disk_bottleneck`, `sim:network_saturation`, `sim:gpu_saturation`, `sim:stale_unknown`) before the initial `/api/stats` poll; renders `#target-host-banner` when `?host=` is supplied, scrolls/highlights `FOCUS_TO_BAND_ID[focus]` on `/slo`, and renders a strictly validated `← Return to pmfleet Cohort` breadcrumb (`#return-to-fleet-link`, rejecting non-loopback hosts, embedded credentials, backslashes, or non-`8775` ports).
 - **App 1 (`/`) Parity & Native Desktop Pill (`pmhost/app.py`):** App 1 (`/`) includes the Six-Lens Holistic Verdict Strip (`#holistic-six-lens-strip`), `#src-stale_unknown` (`Sim: Stale (>30s UNKNOWN)`), `#poll-status-badge`, and `#glossary-drawer`; the native `tkinter.Canvas` pill (`pmhost/app.py`) renders a live `Holistic: <verdict>` badge (`tag="holistic_badge"`) and clickable `SLO ↗` launcher (`tag="open_slo_web"`) opening `http://127.0.0.1:8765/slo?window=300`.
 
-### 1. Clean-Clone Installation & Native Packaging (`v0.3.0`, Zero Runtime Dependencies)
+### 1. Clean-Clone Installation & Native Packaging (`v0.4.0`, Zero Runtime Dependencies)
 
 `pmhost` requires only **Python 3.12+** (zero third-party runtime dependencies). From a fresh clone:
 
@@ -90,7 +117,7 @@ cd pmhost
 python -m pip install --no-build-isolation --no-deps .
 ```
 
-Native Windows portable/MSI and Linux `.deb`/`.rpm` package builders live in [`packaging/README.md`](packaging/README.md).
+Native Windows portable/MSI, Linux `.deb`/`.rpm`, and macOS Homebrew (`Formula/pmhost.rb`) / `.pkg` (`packaging/macos/build-pkg.sh`) package builders live in [`packaging/README.md`](packaging/README.md).
 
 Or run directly from the checkout without installing:
 
@@ -169,8 +196,8 @@ In addition to live **Lens 1 (Resource Impact: "What hurts now")** telemetry, `p
 
 - **pmhost**: [`./pmhost/README.md`](./pmhost/README.md) — Core Python telemetry package containing the OS-independent collector and Good-Minute SLO engine (`[pmhost/collector.py:HostTelemetryCollector]`, `[pmhost/collector.py:create_collector]`), native Windows (`[pmhost/windows_collector.py:WindowsHostTelemetryCollector]`) and Linux (`[pmhost/linux_collector.py:LinuxHostTelemetryCollector]`) backends, `pmproxy` enrichment bridge (`[pmhost/pcp_bridge.py:PmproxyBridge]`), PCP metric, `pmie`/SLI rule, and Six-Lens holistic verdict catalog (`[pmhost/pcp_catalog.py:PCP_METRIC_CATALOG]`, `[pmhost/pcp_catalog.py:evaluate_pmie_rules]`, `[pmhost/pcp_catalog.py:evaluate_sli_sample]`, `[pmhost/pcp_catalog.py:evaluate_holistic_verdict]`), TTL-cached Plane C posture evaluator (`[pmhost/posture_collector.py:HostPostureEvaluator]`), atomic SLO state store (`[pmhost/slo_store.py:save_slo_state_file]`, `[pmhost/slo_store.py:load_slo_state_file]`), dual-app HTTP server (`[pmhost/web_server.py:ResilientThreadingHTTPServer]`, `[pmhost/web_server.py:StatsHandler]`, `[pmhost/slo_app.py:main]`), and native `tkinter` desktop pill (`[pmhost/app.py:PmhostDesktopApp]`).
 - **grafana**: [`./grafana/README.md`](./grafana/README.md) — Dashboards-as-Code generator, linter, and Prometheus/VictoriaMetrics Good-Minute SLO recording and burn-rate alert rule compiler (`[grafana/generate_dashboard.py:build_dashboard]`, `[grafana/generate_dashboard.py:lint_dashboard]`, `[grafana/linux_dashboard.py:build_linux_dashboard]`, `[grafana/linux_dashboard.py:lint_linux_dashboard]`, `[grafana/slo_rules.py:build_rules_yaml]`, `[grafana/windows_rules.py:WINDOWS]`, `[grafana/linux_rules.py:LINUX]`).
-- **deploy**: [`./deploy/README.md`](./deploy/README.md) — OS service and task registration manifests for running `pmhost.web_server` from an isolated checkout on Windows ([`./deploy/windows/README.md`](./deploy/windows/README.md), `[deploy/windows/Register-PmhostTask.ps1:$TaskName]`) and Linux ([`./deploy/linux/README.md`](./deploy/linux/README.md), `[deploy/linux/pmhost.service:ExecStart]`).
-- **packaging**: [`./packaging/README.md`](./packaging/README.md) — Reproducible Windows portable/MSI (`Build-PortableBundle.ps1`, `pmhost.wxs`) and Linux `.deb`/`.rpm` (`build_deb.sh`, `pmhost.spec`) builders for `v0.3.0`.
+- **deploy**: [`./deploy/README.md`](./deploy/README.md) — OS service and task registration manifests for running `pmhost.web_server` from an isolated checkout on Windows ([`./deploy/windows/README.md`](./deploy/windows/README.md), `[deploy/windows/Register-PmhostTask.ps1:$TaskName]`), Linux ([`./deploy/linux/README.md`](./deploy/linux/README.md), `[deploy/linux/pmhost.service:ExecStart]`), and macOS (`deploy/macos/install-macos.sh`, `deploy/macos/com.pmhost.agent.plist`, `deploy/macos/darwin.conf`, `deploy/macos/darwin.pmlogger.conf`, `deploy/macos/darwin.pmie`).
+- **packaging**: [`./packaging/README.md`](./packaging/README.md) — Reproducible Windows portable/MSI (`Build-PortableBundle.ps1`, `pmhost.wxs`), Linux `.deb`/`.rpm` (`build_deb.sh`, `pmhost.spec`), and macOS Homebrew (`Formula/pmhost.rb`) / `.pkg` (`packaging/macos/build-pkg.sh`) builders for `v0.4.0`.
 
 ## Invariants
 

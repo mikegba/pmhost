@@ -1,6 +1,6 @@
 # `pmhost` User Guide for Platform Engineers, Support Engineers, and Incident Responders
 
-*   **Applies to:** `pmhost v0.3.0` (Windows, Linux, and remote Windows/Linux/macOS `pmcd` targets)
+*   **Applies to:** `pmhost v0.4.0` (Windows, Linux, and macOS `pmcd` targets)
 *   **Audience:** Platform engineers, SREs, support engineers, and on-call incident responders
 
 ---
@@ -30,7 +30,7 @@ Open:
 - **App 2 (9-Band Good-Minute SLO Dashboard):** `http://127.0.0.1:8765/slo`
 - **Raw Telemetry API:** `http://127.0.0.1:8765/api/stats?window=300`
 
-By default, `pmhost` connects to local `pmcd` (`127.0.0.1:44321`) through `pmproxy` (`http://127.0.0.1:44322`). If local `pmcd`/`pmproxy` is stopped, it falls back to native local OS kernel APIs (`local_fallback`) and retries `pmcd` in the background. Pass `--strict-pmcd` to disable fallback, or `--no-pmcd` to use local OS APIs exclusively.
+By default, `pmhost` connects to local `pmcd` (`127.0.0.1:44321`) through `pmproxy` (`http://127.0.0.1:44322`). On Windows and Linux, if local `pmcd`/`pmproxy` is stopped, it falls back to native local OS kernel APIs (`local_fallback`) and retries `pmcd` in the background. On **macOS (Darwin)**, `pmhost` enforces `strict_pmcd=True` (zero local Mach fallback) and renders a **Day-0 macOS Setup Card** with live retry countdown until PCP + `darwin.conf` are active. Pass `--strict-pmcd` to disable fallback on Windows/Linux, or `--no-pmcd` to use local OS APIs exclusively.
 
 ### 1.2 Monitoring a Remote Host (`-H`) or Dynamic Fleet Targets (`?host=`)
 
@@ -201,4 +201,5 @@ curl.exe -s "http://127.0.0.1:8765/api/stats?window=60" | python -c "import sys,
 
 - **Windows Scheduled Task:** See [`deploy/windows/README.md`](../deploy/windows/README.md).
 - **Linux systemd user service:** See [`deploy/linux/README.md`](../deploy/linux/README.md).
-- **Windows portable `.zip` / WiX `.msi` and Linux `.deb` / `.rpm` builders:** See [`packaging/README.md`](../packaging/README.md).
+- **macOS `launchd` LaunchDaemon & loopback-locked PCP setup:** Run `sudo bash deploy/macos/install-macos.sh` (see [`deploy/README.md`](../deploy/README.md) and [`README.md`](../README.md#running-on-macos-darwin--apple-silicon--intel)).
+- **Windows `.zip`/`.msi`, Linux `.deb`/`.rpm`, and macOS Homebrew (`Formula/pmhost.rb`) / `.pkg` (`packaging/macos/build-pkg.sh`) builders:** See [`packaging/README.md`](../packaging/README.md).

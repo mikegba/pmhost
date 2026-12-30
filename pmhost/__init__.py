@@ -1,3 +1,3 @@
 """pmhost: Glanceable Tri-OS System, PSI, Six-Lens Posture & Good-Minute SLO Telemetry."""
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"

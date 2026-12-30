@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  OPTIONAL / STRICTLY OPT-IN ONLY — NEVER installed or bootstrapped by default.
+  Apple defaults net.inet.tcp.disable_access_to_stats=1 on macOS to prevent
+  unprivileged / App-Sandbox processes from side-channel TCP traffic inference.
+  Install this plist ONLY on dedicated macOS CI/build servers with explicit
+  InfoSec approval. Corporate Mac laptops should rely on darwin_sockets
+  (Domain 154 via net.inet.tcp.pcblist_n), which works with disable_access_to_stats=1.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>io.pmhost.tcpstats</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/sbin/sysctl</string>
+        <string>-w</string>
+        <string>net.inet.tcp.disable_access_to_stats=0</string>
+    </array>
+
+    <key>RunAtLoad</key>
+    <true/>
+</dict>
+</plist>

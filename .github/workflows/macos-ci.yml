@@ -1,0 +1,144 @@
+name: pmhost macOS Apple Silicon CI & Schema-Drift Gate
+
+on:
+  pull_request:
+    paths:
+      - "pmhost/**"
+      - "deploy/macos/**"
+      - "Formula/**"
+      - "packaging/macos/**"
+      - "grafana/darwin_*.py"
+      - "scripts/capture_darwin_fixture.py"
+      - "tests/fixtures/darwin_pminfo_schema.json"
+      - "tests/test_darwin_*.py"
+      - "tests/test_macos_packaging_and_schema.py"
+      - ".github/workflows/macos-ci.yml"
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+
+jobs:
+  macos-arm64-e2e:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify Grafana Darwin dashboard & rules generation + zero drift
+        run: |
+          python3 grafana/generate_dashboard.py
+          git diff --exit-code -- grafana/
+
+      - name: Run full Python unit test suite on macOS ARM64
+        run: python3 -m unittest discover -s tests -p "test_*.py" -v
+
+      - name: Validate launchd plists, Homebrew formula & shell scripts syntax
+        run: |
+          plutil -lint deploy/macos/com.pmhost.agent.plist
+          plutil -lint deploy/macos/io.pmhost.tcpstats.plist
+          ruby -c Formula/pmhost.rb
+          bash -n deploy/macos/install-macos.sh
+          bash -n deploy/macos/start-pcp-stack.sh
+          bash -n deploy/macos/status-pcp-stack.sh
+          bash -n packaging/macos/build-pkg.sh
+
+      - name: Build macOS installer package (.pkg)
+        run: bash packaging/macos/build-pkg.sh 0.4.0
+
+      - name: Install PCP (pcp-perf) & run live 30s load + schema-drift gate
+        run: |
+          set -euo pipefail
+          if ! command -v pmcd >/dev/null 2>&1; then
+            brew install performancecopilot/performancecopilot/pcp-perf
+          fi
+          # Install into root-owned /Library/Application Support/pmhost/app (readable by UserName=pcp)
+          sudo bash deploy/macos/install-macos.sh --python "$(which python3)"
+          # Poll pmproxy & pmhost readiness up to 30s (never blind sleep)
+          ready=0
+          for _ in $(seq 1 30); do
+            if curl -fsS --max-time 2 "http://127.0.0.1:44322/pmapi/metric?names=hinv.ncpu" >/dev/null 2>&1 \
+               && curl -fsS --max-time 2 "http://127.0.0.1:8765/api/stats?window=60" >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [[ "${ready}" -ne 1 ]]; then
+            echo "ERROR: pmproxy or pmhost failed to become ready within 30s" >&2
+            sudo tail -n 100 /Library/Logs/pmhost/pmhost.stderr.log 2>/dev/null || true
+            exit 1
+          fi
+          # 30-second deterministic synthetic load (CPU burn, disk fsync, memory allocation, loopback TCP)
+          python3 - <<'PY'
+          import os, socket, tempfile, threading, time
+          stop = time.monotonic() + 30.0
+          def cpu_worker():
+              x = 0
+              while time.monotonic() < stop:
+                  x = (x + 1) % 1000003
+          def disk_worker():
+              with tempfile.NamedTemporaryFile(delete=True) as fh:
+                  buf = b"x" * 65536
+                  while time.monotonic() < stop:
+                      fh.seek(0)
+                      fh.write(buf)
+                      fh.flush()
+                      os.fsync(fh.fileno())
+                      time.sleep(0.05)
+          def mem_and_tcp_worker():
+              srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+              srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+              srv.bind(("127.0.0.1", 0))
+              srv.listen(4)
+              port = srv.getsockname()[1]
+              srv.settimeout(1.0)
+              def accept_loop():
+                  while time.monotonic() < stop:
+                      try:
+                          conn, _ = srv.accept()
+                          conn.settimeout(1.0)
+                          while conn.recv(4096):
+                              pass
+                          conn.close()
+                      except OSError:
+                          pass
+              at = threading.Thread(target=accept_loop, daemon=True)
+              at.start()
+              chunks = [bytearray(2 * 1024 * 1024) for _ in range(16)]  # 32 MiB bounded
+              while time.monotonic() < stop:
+                  try:
+                      cli = socket.create_connection(("127.0.0.1", port), timeout=1.0)
+                      cli.sendall(b"pcp-macos-ci-load" * 256)
+                      cli.close()
+                  except OSError:
+                      pass
+                  time.sleep(0.1)
+              chunks.clear()
+              srv.close()
+          threads = [
+              threading.Thread(target=cpu_worker, daemon=True),
+              threading.Thread(target=disk_worker, daemon=True),
+              threading.Thread(target=mem_and_tcp_worker, daemon=True),
+          ]
+          for t in threads:
+              t.start()
+          for t in threads:
+              t.join()
+          PY
+          # Schema-drift gate against golden darwin_pminfo_schema.json
+          python3 scripts/capture_darwin_fixture.py --check-schema
+          # Live pmhost /api/stats verification
+          curl -fsS --max-time 5 "http://127.0.0.1:8765/api/stats?window=60" | python3 - <<'PY'
+          import json, sys
+          snap = json.load(sys.stdin)
+          assert snap["platform"]["os"] in ("darwin", "macos"), snap["platform"]
+          assert snap["platform"]["telemetry_source"] != "pmcd_unreachable", snap["platform"]
+          assert snap["cpu"]["total_pct"] is not None
+          assert snap["memory"]["total_gb"] > 0
+          print("LIVE MACOS E2E PASS:", snap["platform"]["telemetry_source"], snap["holistic"]["verdict"])
+          PY

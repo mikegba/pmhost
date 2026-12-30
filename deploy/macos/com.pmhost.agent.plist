@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.pmhost.agent</string>
+
+    <key>UserName</key>
+    <string>pcp</string>
+    <key>GroupName</key>
+    <string>pcp</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>__PMHOST_PYTHON__</string>
+        <string>-u</string>
+        <string>-m</string>
+        <string>pmhost.web_server</string>
+        <string>--host</string>
+        <string>127.0.0.1</string>
+        <string>--port</string>
+        <string>8765</string>
+        <string>--strict-pmcd</string>
+        <string>--state-file</string>
+        <string>/Library/Application Support/pmhost/state/slo_state.json</string>
+        <string>--archive-dir</string>
+        <string>__PCP_LOG_DIR__/pmlogger</string>
+        <string>--posture-export-path</string>
+        <string>__PCP_VAR_DIR__/pmdas/json/pmhost/pmhost_posture.json</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>__PMHOST_DIR__</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>PYTHONUNBUFFERED</key>
+        <string>1</string>
+        <key>PCP_DERIVED_CONFIG</key>
+        <string>__PCP_VAR_DIR__/config/derived</string>
+    </dict>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>KeepAlive</key>
+    <true/>
+
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+
+    <key>ProcessType</key>
+    <string>Background</string>
+
+    <key>StandardOutPath</key>
+    <string>/Library/Logs/pmhost/pmhost.stdout.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Library/Logs/pmhost/pmhost.stderr.log</string>
+</dict>
+</plist>

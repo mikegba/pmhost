@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import ssl
 import threading
 import time
 from collections import OrderedDict
@@ -146,6 +147,9 @@ class PmcdContextPool:
         allowlist: Optional[PmcdTargetAllowlist] = None,
         max_targets: int = 8,
         idle_ttl_sec: float = 300.0,
+        ssl_context: Optional[ssl.SSLContext] = None,
+        auth_token: Optional[str] = None,
+        allow_insecure_pmproxy: bool = False,
         collector_factory: Optional[Callable[[str], HostTelemetryCollector]] = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
@@ -156,6 +160,9 @@ class PmcdContextPool:
         self._allowlist = allowlist or PmcdTargetAllowlist((), default_host=self._default_host)
         self._max_targets = max(1, int(max_targets))
         self._idle_ttl_sec = max(1.0, float(idle_ttl_sec))
+        self._ssl_context = ssl_context
+        self._auth_token = auth_token
+        self._allow_insecure_pmproxy = bool(allow_insecure_pmproxy)
         self._clock = clock
         self._collector_factory = collector_factory or self._default_factory
 
@@ -171,6 +178,9 @@ class PmcdContextPool:
             pmproxy_url=self._pmproxy_url,
             strict_pmcd=True,
             fallback_collector=None,
+            ssl_context=self._ssl_context,
+            auth_token=self._auth_token,
+            allow_insecure_pmproxy=self._allow_insecure_pmproxy,
             history_len=3600,
         )
         coll.start_sampler(interval_s=1.0)

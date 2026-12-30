@@ -11,17 +11,29 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Dict, FrozenSet, Iterable, Optional
 from urllib.parse import parse_qs, urlparse
-from .collector import create_collector
+from .collector import HostTelemetryCollector, create_collector
 from .fleet_shipper import FleetEdgeShipper, build_client_ssl_context
 from .slo_store import default_slo_state_path
 
-_COLLECTOR = create_collector(history_len=3600)
+_COLLECTOR: Optional[HostTelemetryCollector] = None
+_COLLECTOR_LOCK = threading.Lock()
+
+
+def get_default_collector() -> HostTelemetryCollector:
+    """Lazily instantiate the default local collector on first use (never at module import time)."""
+    global _COLLECTOR
+    if _COLLECTOR is None:
+        with _COLLECTOR_LOCK:
+            if _COLLECTOR is None:
+                _COLLECTOR = create_collector(history_len=3600)
+    return _COLLECTOR
 _UI_DIR = Path(__file__).resolve().parent / "ui"
 _UI_PILL_PATH = _UI_DIR / "index.html"
 _UI_SLO_PATH = _UI_DIR / "slo.html"
@@ -139,7 +151,7 @@ class StatsHandler(BaseHTTPRequestHandler):
                         self._safe_write(400, "application/json", err)
                         return
                 else:
-                    coll = getattr(self.server, "collector", _COLLECTOR)
+                    coll = getattr(self.server, "collector", None) or get_default_collector()
                 snap = coll.view_snapshot(window_sec=window_sec)
                 payload = json.dumps(snap).encode("utf-8")
                 self._safe_write(200, "application/json", payload)
@@ -182,6 +194,19 @@ def main() -> None:
                         help="Target local or remote pmcd host[:port] (default: 127.0.0.1:44321)")
     parser.add_argument("--pmproxy-url", default=os.environ.get("PMHOST_PMPROXY", "http://127.0.0.1:44322"),
                         help="pmproxy HTTP/HTTPS PMAPI base URL (default: http://127.0.0.1:44322)")
+    parser.add_argument("--pmproxy-token", default=os.environ.get("PMHOST_PMPROXY_TOKEN"),
+                        help="Optional Bearer token for authenticated HTTPS pmproxy (prefer PMHOST_PMPROXY_TOKEN env or --pmproxy-token-file)")
+    parser.add_argument("--pmproxy-token-file", default=os.environ.get("PMHOST_PMPROXY_TOKEN_FILE"), metavar="PATH",
+                        help="Path to file containing pmproxy Bearer token (POSIX mode <= 0600)")
+    parser.add_argument("--allow-insecure-pmproxy", action="store_true",
+                        default=os.environ.get("PMHOST_ALLOW_INSECURE_PMPROXY", "").lower() in ("1", "true", "yes"),
+                        help="Allow plaintext http:// pmproxy URLs for non-loopback targets (not recommended)")
+    parser.add_argument("--pmproxy-ca-cert", default=os.environ.get("PMHOST_PMPROXY_CA_CERT"),
+                        help="Optional CA certificate bundle for verifying HTTPS pmproxy server")
+    parser.add_argument("--pmproxy-client-cert", default=os.environ.get("PMHOST_PMPROXY_CLIENT_CERT"),
+                        help="Optional client TLS certificate for mTLS to pmproxy")
+    parser.add_argument("--pmproxy-client-key", default=os.environ.get("PMHOST_PMPROXY_CLIENT_KEY"),
+                        help="Optional client TLS private key for mTLS to pmproxy (POSIX mode <= 0600)")
     parser.add_argument("--strict-pmcd", action="store_true",
                         default=os.environ.get("PMHOST_STRICT_PMCD", "").lower() in ("1", "true", "yes"),
                         help="Disable localhost OS collector fallback when pmcd/pmproxy is unreachable")
@@ -223,9 +248,35 @@ def main() -> None:
     args = parser.parse_args()
     if args.headless and not args.pmfleet_url:
         parser.error("--headless mode requires --pmfleet-url (or PMHOST_PMFLEET_URL)")
+    if args.no_pmcd and not args.archive_replay and sys.platform == "darwin":
+        parser.error(
+            "--no-pmcd is not supported on macOS; pmhost uses PCP pmcd/pmproxy as the canonical Darwin collector. "
+            "Install PCP via `brew install performancecopilot/performancecopilot/pcp-perf` and run `./deploy/macos/install-macos.sh`."
+        )
+
+    if args.pmproxy_client_key and not args.pmproxy_client_cert:
+        parser.error("--pmproxy-client-key requires --pmproxy-client-cert")
+
+    pmproxy_token = args.pmproxy_token
+    if not pmproxy_token and args.pmproxy_token_file:
+        from .fleet_shipper import check_private_key_permissions
+
+        check_private_key_permissions(args.pmproxy_token_file)
+        pmproxy_token = Path(args.pmproxy_token_file).read_text(encoding="utf-8").strip() or None
+
+    raw_pmproxy_url = (args.pmproxy_url or "").strip()
+    effective_pmproxy_url = "http://127.0.0.1:44322" if (not raw_pmproxy_url or raw_pmproxy_url.lower() == "off") else raw_pmproxy_url
+
+    pmproxy_ssl_ctx = None
+    if args.pmproxy_ca_cert or args.pmproxy_client_cert:
+        pmproxy_ssl_ctx = build_client_ssl_context(
+            ca_file=args.pmproxy_ca_cert,
+            cert_file=args.pmproxy_client_cert,
+            key_file=args.pmproxy_client_key,
+        )
 
     if args.no_pmcd and not args.archive_replay:
-        collector = _COLLECTOR
+        collector = get_default_collector()
     else:
         from .pmcd_client import is_localhost_hostspec
         from .pmcd_collector import PmcdHostTelemetryCollector
@@ -234,18 +285,22 @@ def main() -> None:
         archive_root = args.allow_archive_dir
         if archive_path and not archive_root:
             archive_root = os.path.dirname(os.path.realpath(archive_path))
+        effective_strict = bool(args.strict_pmcd or sys.platform == "darwin")
         fallback = (
-            _COLLECTOR
-            if (not archive_path and is_localhost_hostspec(args.pmcd_host) and not args.strict_pmcd)
+            get_default_collector()
+            if (not archive_path and is_localhost_hostspec(args.pmcd_host) and not effective_strict)
             else None
         )
         collector = PmcdHostTelemetryCollector(
             pmcd_host=args.pmcd_host,
-            pmproxy_url=args.pmproxy_url,
+            pmproxy_url=effective_pmproxy_url,
             archivefile=archive_path,
             allowed_archive_root=archive_root,
-            strict_pmcd=args.strict_pmcd,
+            strict_pmcd=effective_strict,
             fallback_collector=fallback,
+            ssl_context=pmproxy_ssl_ctx,
+            auth_token=pmproxy_token,
+            allow_insecure_pmproxy=args.allow_insecure_pmproxy,
             history_len=3600,
         )
     collector.attach_slo_state_file(args.state_file)
@@ -310,15 +365,27 @@ def main() -> None:
     pmcd_pool = PmcdContextPool(
         default_collector=collector,
         default_host=args.pmcd_host,
-        pmproxy_url=args.pmproxy_url,
+        pmproxy_url=effective_pmproxy_url,
         allowlist=allowlist,
+        ssl_context=pmproxy_ssl_ctx,
+        auth_token=pmproxy_token,
+        allow_insecure_pmproxy=args.allow_insecure_pmproxy,
     )
 
     srv = ResilientThreadingHTTPServer((args.host, args.port), StatsHandler)
     srv.allowed_hosts = allowed_hosts(args.host, args.allow_host)
     srv.collector = collector
     srv.pmcd_pool = pmcd_pool
-    src_mode = collector.platform_info().get("telemetry_source", "local")
+    plat = collector.platform_info()
+    src_mode = plat.get("telemetry_source", "local")
+    if src_mode == "pmcd_unreachable" and plat.get("os") == "darwin":
+        print(
+            "WARNING: macOS PCP pmcd/pmproxy is unreachable. Run:\n"
+            "  brew install performancecopilot/performancecopilot/pcp-perf\n"
+            "  ./deploy/macos/install-macos.sh\n"
+            "pmhost will retry automatically every few seconds.",
+            file=sys.stderr,
+        )
     print(f"pmhost telemetry source: {src_mode} (target pmcd={args.pmcd_host} via {args.pmproxy_url})")
     print(f"pmhost App 1 (Menu-Bar Pill & Flyouts) listening on http://{args.host}:{args.port}/")
     print(f"pmhost App 2 (9-Band Good-Minute SLO Dashboard) listening on http://{args.host}:{args.port}/slo")
