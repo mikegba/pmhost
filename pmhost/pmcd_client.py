@@ -99,7 +99,13 @@ def validate_hostspec(hostspec: str) -> str:
     bare_host = _extract_host_from_hostspec(hs)
     if _is_blocked_host_literal(bare_host):
         raise ValueError(f"Blocked SSRF/metadata pmcd hostspec: {hs!r}")
-    if ":" in hs and not hs.startswith("[") and hs.count(":") == 1:
+    if hs.startswith("["):
+        m_v6 = re.match(r"^\[([^\]]+)\](?::(\d{1,5}))?$", hs)
+        if not m_v6:
+            raise ValueError(f"Invalid bracketed IPv6 hostspec: {hs!r}")
+        if m_v6.group(2) is not None and not (1 <= int(m_v6.group(2)) <= 65535):
+            raise ValueError(f"Invalid pmcd port in hostspec: {hs!r}")
+    elif ":" in hs and hs.count(":") == 1:
         _, port_s = hs.rsplit(":", 1)
         if not port_s.isdigit() or not (1 <= int(port_s) <= 65535):
             raise ValueError(f"Invalid pmcd port in hostspec: {hs!r}")
@@ -148,15 +154,41 @@ def validate_archivefile(archivefile: str, allowed_root: str | os.PathLike) -> s
     return real_target
 
 
-def resolve_and_validate_pmproxy_url(pmproxy_url: str) -> Tuple[str, str, str, int]:
+def _is_loopback_ip(pinned_ip: str) -> bool:
+    try:
+        ip_obj = ipaddress.ip_address(pinned_ip.split("%", 1)[0])
+        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+            ip_obj = ip_obj.ipv4_mapped
+        return bool(ip_obj.is_loopback)
+    except ValueError:
+        return False
+
+
+def format_host_header(hostname: str, port: int) -> str:
+    h = hostname.strip("[]")
+    return f"[{h}]:{port}" if ":" in h else f"{h}:{port}"
+
+
+def resolve_and_validate_pmproxy_url(
+    pmproxy_url: str,
+    *,
+    allow_insecure_pmproxy: bool = False,
+) -> Tuple[str, str, str, int]:
     """Validate and DNS-resolve a pmproxy HTTP/HTTPS base URL against SSRF/DNS-rebinding."""
     parsed = urlparse((pmproxy_url or "").strip())
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         raise ValueError(f"Invalid pmproxy URL: {pmproxy_url!r}")
+    if parsed.username or parsed.password:
+        raise ValueError("Embedded credentials are not permitted in pmproxy URL")
     hostname = parsed.hostname
     if _is_blocked_host_literal(hostname):
         raise ValueError(f"Blocked SSRF pmproxy host: {hostname!r}")
-    port = parsed.port or (443 if parsed.scheme == "https" else 44322)
+    if parsed.port is not None:
+        if not (1 <= parsed.port <= 65535):
+            raise ValueError(f"Invalid pmproxy port: {parsed.port}")
+        port = parsed.port
+    else:
+        port = 443 if parsed.scheme == "https" else 44322
     try:
         infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
     except OSError as exc:
@@ -172,6 +204,11 @@ def resolve_and_validate_pmproxy_url(pmproxy_url: str) -> Tuple[str, str, str, i
         if pinned_ip is None:
             pinned_ip = raw_ip
     assert pinned_ip is not None
+    if parsed.scheme == "http" and not allow_insecure_pmproxy and not _is_loopback_ip(pinned_ip):
+        raise ValueError(
+            f"Refusing plaintext http:// pmproxy URL for non-loopback host {hostname!r} ({pinned_ip}); "
+            "use https:// with TLS or pass --allow-insecure-pmproxy explicitly"
+        )
     return parsed.scheme, hostname, pinned_ip, port
 
 
@@ -214,6 +251,17 @@ class CounterRateTracker:
     def clear(self) -> None:
         self._prev.clear()
 
+    def clear_metric(self, metric: str) -> None:
+        stale = [k for k in self._prev if k[0] == metric]
+        for k in stale:
+            self._prev.pop(k, None)
+
+    def prune_metric_instances(self, metric: str, active_insts: Iterable[Optional[int]]) -> None:
+        keep = set(active_insts)
+        stale = [k for k in self._prev if k[0] == metric and k[1] not in keep]
+        for k in stale:
+            self._prev.pop(k, None)
+
     def update(
         self,
         metric: str,
@@ -236,10 +284,16 @@ class CounterRateTracker:
             return None
         delta = value - prev_val
         if delta < 0.0:
-            # Handle standard 32-bit unsigned counter wraparound cleanly
+            # Handle genuine 32-bit unsigned counter wraparound only when both values fit in uint32
             mt = (metric_type or "").lower()
-            if mt in ("u32", "32") and prev_val > (1 << 31) and value >= 0.0:
+            if (
+                mt in ("u32", "32")
+                and (1 << 31) < prev_val < _UINT32_MOD
+                and 0.0 <= value < _UINT32_MOD
+            ):
                 delta = (value + _UINT32_MOD) - prev_val
+                if delta < 0.0:
+                    return None
             else:
                 return None
         return delta / dt
@@ -281,6 +335,8 @@ class PmcdPmapiClient:
         timeout_sec: float = 1.5,
         polltimeout: int = 30,
         ssl_context: Optional[ssl.SSLContext] = None,
+        auth_token: Optional[str] = None,
+        allow_insecure_pmproxy: bool = False,
     ) -> None:
         self.pmproxy_url = (pmproxy_url or DEFAULT_PMPROXY_URL).strip().rstrip("/")
         self.archivefile: Optional[str] = None
@@ -294,6 +350,8 @@ class PmcdPmapiClient:
         self.timeout_sec = max(0.2, float(timeout_sec))
         self.polltimeout = max(10, min(300, int(polltimeout)))
         self.ssl_context = ssl_context
+        self.auth_token: Optional[str] = (auth_token or "").strip() or None
+        self.allow_insecure_pmproxy = bool(allow_insecure_pmproxy)
 
         self._lock = threading.Lock()
         self._conn: Optional[http.client.HTTPConnection] = None
@@ -334,8 +392,11 @@ class PmcdPmapiClient:
     def _ensure_conn_unlocked(self) -> http.client.HTTPConnection:
         if self._conn is not None:
             return self._conn
-        scheme, hostname, pinned_ip, port = resolve_and_validate_pmproxy_url(self.pmproxy_url)
-        self._host_header = f"{hostname}:{port}"
+        scheme, hostname, pinned_ip, port = resolve_and_validate_pmproxy_url(
+            self.pmproxy_url,
+            allow_insecure_pmproxy=self.allow_insecure_pmproxy,
+        )
+        self._host_header = format_host_header(hostname, port)
         if scheme == "https":
             ctx = self.ssl_context
             if ctx is None:
@@ -355,10 +416,14 @@ class PmcdPmapiClient:
     def _get_json_unlocked(self, path: str) -> Tuple[int, Dict[str, Any]]:
         last_exc: Optional[Exception] = None
         for attempt in range(2):
+            reused_conn = self._conn is not None
             conn = self._ensure_conn_unlocked()
             try:
                 # Never send Connection: close (avoids PCP 7.1.1 chunked truncation)
-                conn.request("GET", path, headers={"Host": self._host_header, "Accept": "application/json"})
+                headers = {"Host": self._host_header, "Accept": "application/json"}
+                if self.auth_token:
+                    headers["Authorization"] = f"Bearer {self.auth_token}"
+                conn.request("GET", path, headers=headers)
                 resp = conn.getresponse()
                 raw = resp.read(MAX_PMAPI_RESPONSE_BYTES + 1)
                 if len(raw) > MAX_PMAPI_RESPONSE_BYTES:
@@ -371,11 +436,24 @@ class PmcdPmapiClient:
                 if not isinstance(data, dict):
                     raise PmapiError("PMAPI JSON root must be an object")
                 return status, data
-            except (http.client.HTTPException, OSError) as exc:
+            except (TimeoutError, socket.timeout) as exc:
+                # Never retry a full timeout: fails fast instead of doubling latency
+                self._close_conn_unlocked()
+                raise PmapiError(f"PMAPI request timed out: {exc}") from exc
+            except (
+                http.client.RemoteDisconnected,
+                http.client.BadStatusLine,
+                ConnectionResetError,
+                BrokenPipeError,
+            ) as exc:
+                # Retry once only when a stale keep-alive socket was dropped by peer
                 self._close_conn_unlocked()
                 last_exc = exc
-                if attempt == 0:
+                if attempt == 0 and reused_conn:
                     continue
+                raise PmapiError(f"PMAPI transport error: {exc}") from exc
+            except (http.client.HTTPException, OSError) as exc:
+                self._close_conn_unlocked()
                 raise PmapiError(f"PMAPI transport error: {exc}") from exc
             except ValueError as exc:
                 self._close_conn_unlocked()
@@ -393,6 +471,9 @@ class PmcdPmapiClient:
         else:
             qs = f"hostspec={quote(self.hostspec, safe=':.[]-')}&polltimeout={self.polltimeout}"
         status, data = self._get_json_unlocked(f"/pmapi/context?{qs}")
+        if status in (401, 403):
+            msg = data.get("message") or f"HTTP {status}"
+            raise PmapiError(f"PMAPI authentication failed for {self.hostspec}: {msg}")
         if status != 200 or not isinstance(data.get("context"), int):
             msg = data.get("message") or f"HTTP {status}"
             raise PmapiError(f"Failed to open PMAPI context for {self.hostspec}: {msg}")
@@ -418,7 +499,7 @@ class PmcdPmapiClient:
                 status, data = self._get_json_unlocked(
                     f"/pmapi/metric?context={self._context_id}&names={names_param}"
                 )
-                if status in (400, 404, 410):
+                if status == 410 or (status == 400 and "context" in str(data.get("message") or "").lower()):
                     # Context may have expired; re-open once
                     self._open_context_unlocked()
                     status, data = self._get_json_unlocked(
@@ -456,7 +537,7 @@ class PmcdPmapiClient:
             status, data = self._get_json_unlocked(
                 f"/pmapi/indom?context={self._context_id}&indom={indom_q}"
             )
-            if status in (400, 404, 410):
+            if status == 410 or (status == 400 and "context" in str(data.get("message") or "").lower()):
                 self._open_context_unlocked()
                 status, data = self._get_json_unlocked(
                     f"/pmapi/indom?context={self._context_id}&indom={indom_q}"
@@ -481,7 +562,7 @@ class PmcdPmapiClient:
             status, data = self._get_json_unlocked(
                 f"/pmapi/fetch?context={self._context_id}&names={names_param}"
             )
-            if status in (400, 404, 410):
+            if status == 410 or (status == 400 and "context" in str(data.get("message") or "").lower()):
                 self._open_context_unlocked()
                 status, data = self._get_json_unlocked(
                     f"/pmapi/fetch?context={self._context_id}&names={names_param}"

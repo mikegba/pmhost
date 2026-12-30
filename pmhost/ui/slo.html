@@ -72,7 +72,7 @@
             APP 2 • 4K WIDESCREEN 9-BAND SLO &amp; P50/P99 HIERARCHY
           </span>
           <h1 class="text-sm sm:text-base font-bold tracking-tight text-slate-100">
-            <span data-linux-text="PCP Linux Host & Per-Socket Health — Good-Minute SLO Dashboard">PCP Windows Host &amp; Per-Socket Health — Good-Minute SLO Dashboard</span>
+            <span data-linux-text="PCP Linux Host & Per-Socket Health — Good-Minute SLO Dashboard" data-darwin-text="PCP macOS Host & Per-Socket Health — Good-Minute SLO Dashboard (Domain 78 + 3 + 154)">PCP Windows Host &amp; Per-Socket Health — Good-Minute SLO Dashboard</span>
           </h1>
           <span class="hidden 2xl:inline text-xs text-slate-400">
             • <strong class="text-slate-300">Audience:</strong> On-call, IC, Service Owner • <strong class="text-slate-300">Question:</strong> Are 99.5% Good-Minute SLOs met, are P99 tails diverging from P50, and which PID/socket is responsible?
@@ -160,7 +160,7 @@
         </summary>
         <div class="grid grid-cols-1 md:grid-cols-3 gap-3 pt-2 mt-2 border-t border-slate-800 text-[11px] text-slate-300 leading-relaxed">
           <div><strong class="text-sky-300 font-mono">1. Unified Severity Scale:</strong> <span class="text-rose-400 font-bold">CRITICAL</span> (active stall/breach), <span class="text-amber-400 font-bold">WARNING</span> (degraded/approaching limit), <span class="text-sky-400 font-bold">WATCH</span> (minor queue), <span class="text-emerald-400 font-bold">OK</span> (nominal), <span class="text-slate-400 font-bold">UNKNOWN</span> (&gt;30s stale).</div>
-          <div><strong class="text-emerald-300 font-mono">2. Percentiles (P50 + P99) &amp; Mode Split:</strong> P50 (Median) and P99 (Tail) plotted together across Disk Read, Disk Write, TCP RTT, Send-Q, and CPU/<span data-linux-text="softirq">DPC</span> cores. Separate graphs for Reads vs Writes.</div>
+          <div><strong class="text-emerald-300 font-mono">2. Percentiles (P50 + P99) &amp; Mode Split:</strong> P50 (Median) and P99 (Tail) plotted together across Disk Read, Disk Write, TCP RTT, Send-Q, and CPU/<span data-linux-text="softirq" data-darwin-text="thermal">DPC</span> cores. Separate graphs for Reads vs Writes.</div>
           <div><strong class="text-purple-300 font-mono">3. Good-Minute SLOs &amp; Fixed Axes:</strong> Objective 99.50%: the budget is 0.5% of the 24h (1,440m) in-memory window = 7.2m, however many minutes are held so far; unknown minutes are excluded, not counted good. Fixed impact y-axes with <code class="text-rose-300">▲ OVERFLOW</code> markers and <code class="text-sky-300">▼ONSET</code> vertical annotations.</div>
         </div>
       </details>
@@ -420,12 +420,22 @@
     let manualExpanded = { memory: false, cpu: false, storage: false, network: false };
     let catalog = {};
     let PLATFORM_OS = "windows";
-    let staticOsTextApplied = false;
+    let staticOsTextAppliedFor = "";
 
-    // Per-OS wording. The first argument is the original Windows literal and is what
-    // Windows (or any snapshot without a platform block) renders, unchanged.
-    function osText(windowsText, linuxText) {
+    // 3-way Per-OS wording ('windows', 'linux', 'darwin'). Defaults darwinText to linuxText if omitted.
+    function osText(windowsText, linuxText, darwinText) {
+      if (PLATFORM_OS === "darwin" || PLATFORM_OS === "macos") {
+        return darwinText !== undefined ? darwinText : linuxText;
+      }
       return PLATFORM_OS === "linux" ? linuxText : windowsText;
+    }
+
+    function fmtNum(v, digits = 1, fallback = "—") {
+      return (typeof v === "number" && Number.isFinite(v)) ? v.toFixed(digits) : fallback;
+    }
+
+    function fmtInt(v, fallback = "—") {
+      return (typeof v === "number" && Number.isFinite(v)) ? Math.round(v).toLocaleString() : fallback;
     }
 
     // Linux name for the memory pressure series: Committed_AS/CommitLimit is only an
@@ -449,6 +459,7 @@
     }
 
     function memPressureName(m) {
+      if (PLATFORM_OS === "darwin" || PLATFORM_OS === "macos") return "VM Swap + Compressor";
       return m.overcommit_mode === 2 ? "Commit (strict)" : "Backing Pressure";
     }
 
@@ -457,12 +468,19 @@
       return (m.handles_max || 0) >= 1e15 ? "unbounded" : (m.handles_max || 0).toLocaleString();
     }
 
-    // Static markup: elements carrying data-linux-text swap their text once on Linux.
+    // Static markup: elements carrying data-linux-text / data-darwin-text swap text when OS changes.
     function applyStaticOsText() {
-      if (staticOsTextApplied || PLATFORM_OS !== "linux") return;
-      document.title = document.title.replace("Windows", "Linux");
-      document.querySelectorAll("[data-linux-text]").forEach(el => { el.textContent = el.dataset.linuxText; });
-      staticOsTextApplied = true;
+      if (staticOsTextAppliedFor === PLATFORM_OS) return;
+      if (PLATFORM_OS === "darwin" || PLATFORM_OS === "macos") {
+        document.title = document.title.replace(/Windows|Linux/g, "macOS");
+        document.querySelectorAll("[data-darwin-text], [data-linux-text]").forEach(el => {
+          el.textContent = el.dataset.darwinText || el.dataset.linuxText;
+        });
+      } else if (PLATFORM_OS === "linux") {
+        document.title = document.title.replace(/Windows|macOS/g, "Linux");
+        document.querySelectorAll("[data-linux-text]").forEach(el => { el.textContent = el.dataset.linuxText; });
+      }
+      staticOsTextAppliedFor = PLATFORM_OS;
     }
 
     function currentHostUiState() {
@@ -1021,7 +1039,8 @@
 
     function isSnapshotStale(d) {
       const ageS = d && d.collector && typeof d.collector.age_s === "number" ? d.collector.age_s : 0;
-      return Boolean(d && d._simulated_stale) || ageS > 30 || (fetchFailed && (Date.now() - lastFetchOkMs > 30000));
+      const unreachable = Boolean(d && d.platform && d.platform.telemetry_source === "pmcd_unreachable");
+      return unreachable || Boolean(d && d._simulated_stale) || ageS > 30 || (fetchFailed && (Date.now() - lastFetchOkMs > 30000));
     }
 
     // R10: per-socket RTT P99 measures distance to the single slowest remote peer and is shown
@@ -1077,12 +1096,12 @@
       const psiModelled = isModelled(d, "psi");
       const irqModelled = isModelled(d, "psi.irq.full");
       const psiWord = psiModelled ? "modelled PSI" : "PSI";
-      const dpcP50 = d.cpu.dpc_p50_pct ?? d.cpu.dpc_pct;
-      const dpcP99 = d.cpu.dpc_p99_pct ?? (d.cpu.dpc_pct + d.cpu.intr_pct);
-      const rP50 = d.disk.read_p50_ms ?? d.disk.read_await_ms;
-      const rP99 = d.disk.read_p99_ms ?? d.disk.read_await_ms;
-      const wP50 = d.disk.write_p50_ms ?? d.disk.write_await_ms;
-      const wP99 = d.disk.write_p99_ms ?? d.disk.write_await_ms;
+      const dpcP50 = d.cpu.dpc_p50_pct ?? d.cpu.dpc_pct ?? null;
+      const dpcP99 = d.cpu.dpc_p99_pct ?? ((typeof d.cpu.dpc_pct === "number" && typeof d.cpu.intr_pct === "number") ? (d.cpu.dpc_pct + d.cpu.intr_pct) : null);
+      const rP50 = d.disk.read_p50_ms ?? d.disk.read_await_ms ?? null;
+      const rP99 = d.disk.read_p99_ms ?? d.disk.read_await_ms ?? null;
+      const wP50 = d.disk.write_p50_ms ?? d.disk.write_await_ms ?? null;
+      const wP99 = d.disk.write_p99_ms ?? d.disk.write_await_ms ?? null;
       // RTT is null when none was read (the Linux /proc/net/tcp fallback, or no established
       // socket): shown as n/a and left out of the network level, never drawn as 0 ms.
       const rttP50 = d.network.rtt_p50_ms ?? null;
@@ -1102,23 +1121,29 @@
         return { key: "OK", cls: "verdict-ok", badge: "✓ OK" };
       }
 
-      const memLevel = (memFull >= 10 || d.memory.commit_pct >= 92) ? "CRITICAL"
-        : (memSome >= 5 || d.memory.commit_pct >= 85) ? "WARNING"
+      const isDarwinHost = PLATFORM_OS === "darwin" || PLATFORM_OS === "macos";
+      const commitVal = typeof d.memory.commit_pct === "number" ? d.memory.commit_pct : null;
+      const memLevel = (memFull >= 10 || (commitVal !== null && commitVal >= 92)) ? "CRITICAL"
+        : (memSome >= 5 || (commitVal !== null && commitVal >= 85)) ? "WARNING"
         : (memSome >= 1) ? "WATCH" : "OK";
-      // Linux: the verdict is PSI-led (cpu.some + irq.full). Per-core softirq is often pinned
-      // to one core by IRQ affinity by design, so it stays a diagnostic in Band 4.2, not a verdict.
-      const cpuLevel = PLATFORM_OS === "linux"
-        ? ((cpuSome >= 25 || irqFull >= 15) ? "CRITICAL"
-          : (cpuSome >= 10 || irqFull >= 8) ? "WARNING"
-          : (cpuSome >= 5) ? "WATCH" : "OK")
-        : ((cpuSome >= 25 || dpcP99 >= 15) ? "CRITICAL"
-          : (cpuSome >= 10 || dpcP99 >= 8) ? "WARNING"
-          : (cpuSome >= 5) ? "WATCH" : "OK");
+      const thermLvl = typeof d.cpu.thermal_pressure_level === "number" ? d.cpu.thermal_pressure_level : null;
+      // Linux: PSI-led (cpu.some + irq.full). macOS: XNU cpu.some + thermal pressure (Mach has no IRQ ticks).
+      const cpuLevel = isDarwinHost
+        ? ((cpuSome >= 25 || (thermLvl !== null && thermLvl >= 3)) ? "CRITICAL"
+          : (cpuSome >= 10 || (thermLvl !== null && thermLvl >= 2)) ? "WARNING"
+          : (cpuSome >= 5 || (thermLvl !== null && thermLvl >= 1)) ? "WATCH" : "OK")
+        : (PLATFORM_OS === "linux"
+          ? ((cpuSome >= 25 || irqFull >= 15) ? "CRITICAL"
+            : (cpuSome >= 10 || irqFull >= 8) ? "WARNING"
+            : (cpuSome >= 5) ? "WATCH" : "OK")
+          : ((cpuSome >= 25 || (dpcP99 !== null && dpcP99 >= 15)) ? "CRITICAL"
+            : (cpuSome >= 10 || (dpcP99 !== null && dpcP99 >= 8)) ? "WARNING"
+            : (cpuSome >= 5) ? "WATCH" : "OK"));
       const vols = (d.disk && d.disk.volumes) || [];
       const worstVol = vols.length ? vols.reduce((acc, v) => v.pct > acc.pct ? v : acc, vols[0]) : null;
       const volPct = worstVol ? worstVol.pct : null;
-      const ioLevel = (ioFull >= 25 || ioSome >= 40 || rP99 >= 25 || wP99 >= 25 || (volPct != null && volPct >= 90)) ? "CRITICAL"
-        : (ioSome >= 15 || rP99 >= 15 || wP99 >= 15 || (volPct != null && volPct >= 80)) ? "WARNING"
+      const ioLevel = (ioFull >= 25 || ioSome >= 40 || (rP99 !== null && rP99 >= 25) || (wP99 !== null && wP99 >= 25) || (volPct != null && volPct >= 90)) ? "CRITICAL"
+        : (ioSome >= 15 || (rP99 !== null && rP99 >= 15) || (wP99 !== null && wP99 >= 15) || (volPct != null && volPct >= 80)) ? "WARNING"
         : (ioSome >= 5) ? "WATCH" : "OK";
       const netLevel = computeNetworkVerdictLevel(d, rttHigh, retransPct, closeWait);
       const anyAvailSliBad = ((d.slo && d.slo.slis) || []).some(s => s.lens === "Availability" && s.good === false);
@@ -1304,12 +1329,13 @@
       const evalStamp = isStale ? "STALE (>30s)" : `eval ${d.timestamp}`;
       const tiles = [
         { title: "OVERALL HOST", rule: "SLI-A1..B3", v: overallVerdict, sub: isStale ? "Telemetry >30s old" : `${psiModelled ? "modelled PSI • " : ""}${slo.slis.filter(s => s.good === true).length}/${slo.slis.length} SLIs good • ${badSlis.length} bad`, spark: la.compliance_history, col: "#34d399", band: "band-1" },
-        { title: "MEMORY SUBSYSTEM", rule: "PSI-02 / MEM-02", v: getVerdict(memLevel), sub: `${psiModelled ? "modelled " : ""}full=${memFull.toFixed(1)}% • ${osText("Commit", d.memory.overcommit_mode === 2 ? "Commit" : "Backing")}=${d.memory.commit_pct.toFixed(1)}%`, spark: d.psi_history["memory.some"], col: "#a78bfa", band: "band-3" },
+        { title: "MEMORY SUBSYSTEM", rule: osText("PSI-02 / MEM-02", "PSI-02 / MEM-02", "MAC-MEM-01 / PSI-02"), v: getVerdict(memLevel), sub: `${psiModelled ? "modelled " : ""}full=${memFull.toFixed(1)}% • ${osText("Commit", d.memory.overcommit_mode === 2 ? "Commit" : "Backing", "VM+Swap")}=${fmtNum(d.memory.commit_pct, 1)}${commitVal !== null ? "%" : ""}`, spark: d.psi_history["memory.some"], col: "#a78bfa", band: "band-3" },
         osText(
-          { title: "CPU & DPC/IRQ", rule: "PSI-01 / CPU-02", v: getVerdict(cpuLevel), sub: `DPC P50=${dpcP50}% P99=${dpcP99}%${psiModelled ? " • modelled PSI" : ""}`, spark: d.cpu.dpc_p99_history, col: "#f59e0b", band: "band-3" },
-          { title: "CPU & IRQ PRESSURE", rule: "PSI-01 / PSI-04", v: getVerdict(cpuLevel), sub: `${psiModelled ? "modelled " : ""}cpu.some=${cpuSome.toFixed(1)}% • ${irqModelled ? "modelled " : ""}irq=${irqFull.toFixed(1)}%`, spark: d.psi_history["cpu.some"], col: "#f59e0b", band: "band-3" }
+          { title: "CPU & DPC/IRQ", rule: "PSI-01 / CPU-02", v: getVerdict(cpuLevel), sub: `DPC P50=${fmtNum(dpcP50, 1)}% P99=${fmtNum(dpcP99, 1)}%${psiModelled ? " • modelled PSI" : ""}`, spark: d.cpu.dpc_p99_history, col: "#f59e0b", band: "band-3" },
+          { title: "CPU & IRQ PRESSURE", rule: "PSI-01 / PSI-04", v: getVerdict(cpuLevel), sub: `${psiModelled ? "modelled " : ""}cpu.some=${cpuSome.toFixed(1)}% • ${irqModelled ? "modelled " : ""}irq=${irqFull.toFixed(1)}%`, spark: d.psi_history["cpu.some"], col: "#f59e0b", band: "band-3" },
+          { title: "CPU & THERMAL", rule: "PSI-01 / MAC-THERM-01", v: getVerdict(cpuLevel), sub: `${psiModelled ? "modelled " : ""}cpu.some=${cpuSome.toFixed(1)}% • Therm=${d.cpu.thermal_pressure_state || "Nominal"}`, spark: d.psi_history["cpu.some"], col: "#f59e0b", band: "band-3" }
         ),
-        { title: "STORAGE I/O", rule: "PSI-03 / FS-01", v: getVerdict(ioLevel), sub: `${psiModelled ? "modelled PSI • " : ""}R P99=${rP99}ms • W P99=${wP99}ms`, spark: d.disk.r_p99_history, col: "#38bdf8", band: "band-3" },
+        { title: "STORAGE I/O", rule: "PSI-03 / FS-01", v: getVerdict(ioLevel), sub: `${psiModelled ? "modelled PSI • " : ""}R P99=${fmtNum(rP99, 1)}ms • W P99=${fmtNum(wP99, 1)}ms`, spark: d.disk.r_p99_history, col: "#38bdf8", band: "band-3" },
         { title: "NETWORK & SOCKETS", rule: "SCK-04 / NET-01", v: getVerdict(netLevel), sub: `RTT P50=${rttMs(rttP50)} P99=${rttMs(rttP99)}`, spark: d.network.rtt_p99_history, col: "#fb7185", band: "band-4" },
         (() => {
           // From the measured SLI-A2 (collection time, rule cadence) and SLI-B1 (coverage of
@@ -1340,14 +1366,26 @@
         </div>
       `).join("");
 
-      // Six-Lens Holistic Verdict Strip (Slide 5 & Slide 24 — BL-POSTURE-6)
+      // Six-Lens Holistic Verdict Strip (Slide 5 & Slide 24 — BL-POSTURE-6) + Day-0 Setup Card
+      const isUnreachable = Boolean(d.platform && d.platform.telemetry_source === "pmcd_unreachable");
       const hol = d.holistic || {};
       const hlenses = hol.lenses || {};
-      const effHolVerdict = isStale ? "Unknown" : (hol.verdict || (overallVerdict.badge === "CRITICAL" || overallVerdict.badge === "WARNING" ? "Unhealthy" : "Healthy"));
-      const effHolConf = isStale ? "Low" : (hol.confidence_cap || (psiModelled ? "Medium" : "High"));
+      const effHolVerdict = (isStale || isUnreachable) ? "Unknown" : (hol.verdict || (overallVerdict.key === "CRITICAL" || overallVerdict.key === "WARNING" ? "Unhealthy" : "Healthy"));
+      const effHolConf = (isStale || isUnreachable) ? "Low" : (hol.confidence_cap || (psiModelled ? "Medium" : "High"));
       const holBadgeCls = effHolVerdict === "Healthy" ? "verdict-ok" : (effHolVerdict === "Unhealthy" ? "verdict-crit" : (effHolVerdict === "Unknown" ? "verdict-unknown" : "verdict-warn"));
-      const l1Val = isStale ? "Unknown" : (overallVerdict.badge === "CRITICAL" || overallVerdict.badge === "WARNING" ? "Impaired" : (hlenses.lens1_impact || "Unimpaired"));
-      const l6Val = isStale ? "Blind" : (hlenses.lens6_observability || (psiModelled ? "Partial" : "Diagnosable"));
+      const l1Val = (isStale || isUnreachable) ? "Unknown" : (overallVerdict.key === "CRITICAL" || overallVerdict.key === "WARNING" ? "Impaired" : (hlenses.lens1_impact || "Unimpaired"));
+      const l6Val = (isStale || isUnreachable) ? "Blind" : (hlenses.lens6_observability || (psiModelled ? "Partial" : "Diagnosable"));
+      const retrySec = Math.max(1, Math.round((selectedRefreshMs || 2000) / 1000));
+      const day0Card = isUnreachable ? `
+        <div id="macos-day0-setup-card" class="mt-2 p-3 rounded-lg border border-amber-500/40 bg-amber-950/30 text-amber-100 text-xs font-mono space-y-1.5">
+          <div class="font-bold text-amber-300">PCP pmcd / pmproxy Unreachable (${d.platform.pmcd_host || "127.0.0.1:44321"}) — Retrying every ${retrySec}s…</div>
+          <div class="text-slate-300">${osText(
+            "Start PCP pmcd and pmproxy services, or check --pmproxy-url.",
+            "Start pcp pmcd and pmproxy (systemctl start pmcd pmproxy).",
+            "On macOS, install and bootstrap PCP via Homebrew:"
+          )}</div>
+          ${isDarwinHost ? `<pre class="p-2 rounded bg-slate-950/80 text-sky-300 overflow-x-auto">brew install performancecopilot/performancecopilot/pcp-perf &amp;&amp; ./deploy/macos/install-macos.sh</pre>` : ""}
+        </div>` : "";
       document.getElementById("holistic-six-lens-strip").innerHTML = `
         <div class="flex flex-wrap items-center justify-between gap-1.5">
           <div class="flex flex-wrap items-center gap-1.5">
@@ -1361,12 +1399,13 @@
           </div>
           <span class="text-[10px] text-slate-400">Conf Cap: <strong class="text-sky-300">${effHolConf}</strong></span>
         </div>
+        ${day0Card}
       `;
 
       const topCpuProc = d.processes.top_cpu[0] || { name: "system", pid: 4, cpu_pct: 0 };
       const topMemProc = d.processes.top_mem[0] || { name: "system", pid: 4, rss_mb: 0 };
       let hypTitle = "Likely Cause Hypothesis: No Active Resource Bottleneck — All SLIs Nominal";
-      let hypDetail = `Zero full-stall pressure across Memory (${memFull.toFixed(1)}%), CPU/IRQ (${irqFull.toFixed(1)}%), and Disk I/O (${ioFull.toFixed(1)}%). Read Latency P50=${rP50}ms / P99=${rP99}ms; Socket RTT P50=${rttMs(rttP50)} / P99=${rttMs(rttP99)}.`;
+      let hypDetail = `Zero full-stall pressure across Memory (${memFull.toFixed(1)}%), ${osText("CPU/IRQ", "CPU/IRQ", "CPU/Thermal")} (${irqFull.toFixed(1)}%), and Disk I/O (${ioFull.toFixed(1)}%). Read Latency P50=${fmtNum(rP50, 1)}ms / P99=${fmtNum(rP99, 1)}ms; Socket RTT P50=${rttMs(rttP50)} / P99=${rttMs(rttP99)}.`;
       let hypConf = "98% Confidence";
       let hypTarget = "band-3";
 
@@ -1377,31 +1416,37 @@
         hypTarget = "band-0";
       } else if (ioLevel === "CRITICAL" || ioLevel === "WARNING") {
         hypTitle = "Likely Cause Hypothesis: Insufficient Storage Resource / Synchronous I/O Queue Saturation (SLI-A6)";
-        hypDetail = `Disk I/O ${psiWord} some=${ioSome.toFixed(1)}% / full=${ioFull.toFixed(1)}% with tail divergence: Read Latency P50=${rP50}ms vs P99=${rP99}ms, Write Latency P50=${wP50}ms vs P99=${wP99}ms.`;
+        hypDetail = `Disk I/O ${psiWord} some=${ioSome.toFixed(1)}% / full=${ioFull.toFixed(1)}% with tail divergence: Read Latency P50=${fmtNum(rP50, 1)}ms vs P99=${fmtNum(rP99, 1)}ms, Write Latency P50=${fmtNum(wP50, 1)}ms vs P99=${fmtNum(wP99, 1)}ms.`;
         hypConf = "94% Confidence";
         hypTarget = "band-4";
       } else if (memLevel === "CRITICAL" || memLevel === "WARNING") {
-        hypTitle = `Likely Cause Hypothesis: Unsupportable Workload Memory Demand & Commit Exhaustion led by ${topMemProc.name} (PID ${topMemProc.pid})`;
-        hypDetail = `Memory ${psiWord} full=${memFull.toFixed(1)}% (>10% SLO ceiling) and ${osText("Windows Commit Charge", `memory ${memPressureName(d.memory).toLowerCase()}`)} at ${d.memory.commit_pct.toFixed(1)}% (>92% ceiling). Top consumer: ${topMemProc.name} (${topMemProc.rss_mb} MB RSS).`;
+        hypTitle = `Likely Cause Hypothesis: Unsupportable Workload Memory Demand & ${osText("Commit Exhaustion", "Memory Backing Exhaustion", "XNU Memory Pressure")} led by ${topMemProc.name} (PID ${topMemProc.pid})`;
+        hypDetail = `Memory ${psiWord} full=${memFull.toFixed(1)}% (>10% SLO ceiling) and ${osText("Windows Commit Charge", `memory ${memPressureName(d.memory).toLowerCase()}`, "VM Swap + Compressor")} at ${fmtNum(d.memory.commit_pct, 1)}% (>92% ceiling). Top consumer: ${topMemProc.name} (${topMemProc.rss_mb} MB RSS).`;
         hypConf = "96% Confidence";
         hypTarget = "band-6";
       } else if (cpuLevel === "CRITICAL" || cpuLevel === "WARNING") {
-        if (PLATFORM_OS === "linux" && irqFull >= 8) {
+        if (isDarwinHost && thermLvl !== null && thermLvl >= 2) {
+          hypTitle = `Likely Cause Hypothesis: macOS Thermal Pressure & DVFS Clock Throttling (MAC-THERM-01 / SLI-A4)`;
+          hypDetail = `XNU thermal pressure is ${d.cpu.thermal_pressure_state || "Elevated"} (level ${thermLvl}) and CPU ${psiWord} some=${cpuSome.toFixed(1)}%. Load 1m=${d.cpu.load[0]} on ${d.ncpu} logical cores; top consumer ${topCpuProc.name} (PID ${topCpuProc.pid}, ${topCpuProc.cpu_pct}%).`;
+        } else if (isDarwinHost) {
+          hypTitle = `Likely Cause Hypothesis: XNU CPU Run-Queue Contention (SLI-A4)`;
+          hypDetail = `CPU ${psiWord} some=${cpuSome.toFixed(1)}%: runnable threads are waiting on Mach scheduler queues. Load 1m=${d.cpu.load[0]} on ${d.ncpu} logical cores; top consumer ${topCpuProc.name} (PID ${topCpuProc.pid}, ${topCpuProc.cpu_pct}%).`;
+        } else if (PLATFORM_OS === "linux" && irqFull >= 8) {
           hypTitle = `Likely Cause Hypothesis: Interrupt (hardirq/softirq) Pressure Stealing CPU (SLI-A4)`;
-          hypDetail = `${irqModelled ? "Modelled IRQ pressure" : "IRQ pressure"} ${irqFull.toFixed(1)}% and CPU ${psiWord} some=${cpuSome.toFixed(1)}%. Hottest core spends ${dpcP99}% in softirq+hardirq (median core ${dpcP50}%): check IRQ affinity / RPS for the busiest NIC or device.`;
+          hypDetail = `${irqModelled ? "Modelled IRQ pressure" : "IRQ pressure"} ${irqFull.toFixed(1)}% and CPU ${psiWord} some=${cpuSome.toFixed(1)}%. Hottest core spends ${fmtNum(dpcP99, 1)}% in softirq+hardirq (median core ${fmtNum(dpcP50, 1)}%): check IRQ affinity / RPS for the busiest NIC or device.`;
         } else if (PLATFORM_OS === "linux") {
           hypTitle = `Likely Cause Hypothesis: CPU Run-Queue Contention (SLI-A4)`;
           hypDetail = `CPU ${psiWord} some=${cpuSome.toFixed(1)}%: runnable tasks are waiting for a CPU. Load 1m=${d.cpu.load[0]} on ${d.ncpu} CPUs; top consumer ${topCpuProc.name} (PID ${topCpuProc.pid}, ${topCpuProc.cpu_pct}%).`;
         } else {
         hypTitle = `Likely Cause Hypothesis: Kernel DPC/Interrupt Preemption Storm & Single-Core Pinning (SLI-A4)`;
-        hypDetail = `CPU ${psiWord} some=${cpuSome.toFixed(1)}% with severe tail divergence across cores: DPC+ISR P50=${dpcP50}% vs Hottest Core P99=${dpcP99}% (>15% ceiling), starving ${topCpuProc.name} (PID ${topCpuProc.pid}).`;
+        hypDetail = `CPU ${psiWord} some=${cpuSome.toFixed(1)}% with severe tail divergence across cores: DPC+ISR P50=${fmtNum(dpcP50, 1)}% vs Hottest Core P99=${fmtNum(dpcP99, 1)}% (>15% ceiling), starving ${topCpuProc.name} (PID ${topCpuProc.pid}).`;
         }
         hypConf = "93% Confidence";
         hypTarget = "band-4";
       }
 
-      // Active Signals Beyond Threshold deep-link pills (Finding 1.4 & 2.5)
-      const activeBreaches = (d.pmie_rules || []).filter(r => r.fired);
+      // Active Signals Beyond Threshold deep-link pills (Finding 1.4 & 2.5); exclude INFO advisories
+      const activeBreaches = (d.pmie_rules || []).filter(r => r.fired && r.severity !== "INFO");
       const breachLinksHtml = activeBreaches.length > 0
         ? `<div class="flex flex-wrap items-center gap-1.5 pt-1 text-[11px] font-mono">
             <span class="text-rose-300 font-bold">What Is Wrong Now (Click to Drill In):</span>
@@ -1457,7 +1502,7 @@
 
       document.getElementById("chart-3b").innerHTML = `
         <div class="flex items-center justify-between">
-          <span class="text-xs font-bold text-slate-200">3B. Are threads stalling for CPU or ${osText("DPC/ISR", "IRQ handling")}?${modelledChip(d, "psi") || modelledChip(d, "psi.irq.full")}</span>
+          <span class="text-xs font-bold text-slate-200">3B. Are threads stalling for CPU or ${osText("DPC/ISR", "IRQ handling", "Thermal Pressure")}?${modelledChip(d, "psi") || modelledChip(d, "psi.irq.full")}</span>
           <a href="#glossary-drawer" class="text-[10px] font-mono text-sky-400 hover:underline">PSI-01 ↗</a>
         </div>
         <div class="text-[10px] font-mono text-slate-400">
@@ -1507,17 +1552,33 @@
       const subsystems = [
         {
           key: "memory",
-          title: osText("4.1 Memory Subsystem Impact — Commit Charge %, Available/Cache GiB & Kernel Pools", `4.1 Memory Subsystem Impact — ${memPressureName(d.memory)} %, Available/Cache GiB & Kernel Slab`),
+          title: osText(
+            "4.1 Memory Subsystem Impact — Commit Charge %, Available/Cache GiB & Kernel Pools",
+            `4.1 Memory Subsystem Impact — ${memPressureName(d.memory)} %, Available/Cache GiB & Kernel Slab`,
+            "4.1 Memory Subsystem Impact — VM Swap + Compressor %, XNU Pressure & Wired/Compressed RAM"
+          ),
           level: memLevel,
           metric: "mem.util.commit_pct",
-          summary: osText(`Commit: ${d.memory.commit_pct.toFixed(1)}% • Avail: ${d.memory.avail_gb} GB • Nonpaged: ${d.memory.nonpaged_mb} MB${d.workloads ? ` • SQL PLE: ${d.workloads.sql_min_ple_s}s • IIS Q: ${d.workloads.iis_max_queue}${isModelled(d, "workloads") ? " (modelled)" : ""}` : ""}`, `${d.memory.overcommit_mode === 2 ? "Commit" : "Backing"}: ${d.memory.commit_pct.toFixed(1)}% • Avail: ${d.memory.avail_gb} GB • Slab unreclaimable: ${d.memory.nonpaged_mb} MB`),
+          summary: osText(
+            `Commit: ${fmtNum(d.memory.commit_pct, 1)}% • Avail: ${d.memory.avail_gb ?? "—"} GB • Nonpaged: ${d.memory.nonpaged_mb ?? "—"} MB${d.workloads ? ` • SQL PLE: ${d.workloads.sql_min_ple_s}s • IIS Q: ${d.workloads.iis_max_queue}${isModelled(d, "workloads") ? " (modelled)" : ""}` : ""}`,
+            `${d.memory.overcommit_mode === 2 ? "Commit" : "Backing"}: ${fmtNum(d.memory.commit_pct, 1)}% • Avail: ${d.memory.avail_gb ?? "—"} GB • Slab unreclaimable: ${d.memory.nonpaged_mb ?? "—"} MB`,
+            `VM+Swap: ${fmtNum(d.memory.commit_pct, 1)}% • Avail: ${d.memory.avail_gb ?? "—"} GB • Wired: ${d.memory.nonpaged_mb ?? "—"} MB • Compressed: ${d.memory.paged_mb ?? "—"} MB`
+          ),
           renderBody: () => `
             <div class="grid grid-cols-1 lg:grid-cols-3 gap-3 pt-2">
               <div class="p-2.5 rounded-lg bg-slate-900/70 border border-slate-800/90 space-y-1">
-                <div class="text-xs font-bold text-slate-200">${osText("4.1A. Will allocations fail from Commit Exhaustion?", d.memory.overcommit_mode === 2 ? "4.1A. Will allocations fail from Commit Exhaustion?" : "4.1A. Is RAM + swap running out (OOM risk)?")}</div>
-                <div class="text-[10px] font-mono text-slate-400">${osText("mem.util.commit_pct", d.memory.overcommit_mode === 2 ? "mem.util.committed_AS / commitLimit" : "mem.util.backing_pct")} • ▲ High is bad (Warn 85%, Crit 92%)</div>
+                <div class="text-xs font-bold text-slate-200">${osText(
+                  "4.1A. Will allocations fail from Commit Exhaustion?",
+                  d.memory.overcommit_mode === 2 ? "4.1A. Will allocations fail from Commit Exhaustion?" : "4.1A. Is RAM + swap running out (OOM risk)?",
+                  "4.1A. Is XNU VM Swap + Compressor under Jetsam pressure?"
+                )}</div>
+                <div class="text-[10px] font-mono text-slate-400">${osText(
+                  "mem.util.commit_pct",
+                  d.memory.overcommit_mode === 2 ? "mem.util.committed_AS / commitLimit" : "mem.util.backing_pct",
+                  "mem.pressure.level / swap.used + mem.util.compressed"
+                )} • ▲ High is bad (Warn 85%, Crit 92%)</div>
                 ${buildThresholdTimeSeriesSVG({
-                  seriesList: [{ name: osText("Commit %", d.memory.overcommit_mode === 2 ? "Commit %" : "Backing %"), data: d.memory.commit_history, color: "#a78bfa", fillOpacity: 0.12 }],
+                  seriesList: [{ name: osText("Commit %", d.memory.overcommit_mode === 2 ? "Commit %" : "Backing %", "VM+Swap %"), data: d.memory.commit_history, color: "#a78bfa", fillOpacity: 0.12 }],
                   yMin: 0,
                   yMax: 100,
                   fixedY: true,
@@ -1536,24 +1597,32 @@
                     { name: "Cache GB", data: d.memory.cache_gb_history, color: "#38bdf8", fillOpacity: 0.06 }
                   ],
                   yMin: 0,
-                  yMax: Math.max(8, d.memory.total_gb),
+                  yMax: Math.max(8, d.memory.total_gb || 8),
                   fixedY: true,
                   thresholds: [{ value: 1.0, label: "1.0 GB Low Watermark", shadeBelow: true }],
                   unit: "G"
                 })}
               </div>
               <div class="p-2.5 rounded-lg bg-slate-900/70 border border-slate-800/90 space-y-1">
-                <div class="text-xs font-bold text-slate-200">${osText("4.1C. Are kernel drivers leaking Nonpaged or Paged Pool?", "4.1C. Is the kernel leaking slab memory?")}</div>
-                <div class="text-[10px] font-mono text-slate-400">${osText("mem.pool.{nonpaged,paged}_bytes", "mem.util.slab{Unreclaimable,Reclaimable}")} • ▲ Rising slope is bad</div>
+                <div class="text-xs font-bold text-slate-200">${osText(
+                  "4.1C. Are kernel drivers leaking Nonpaged or Paged Pool?",
+                  "4.1C. Is the kernel leaking slab memory?",
+                  "4.1C. Are Wired RAM (Kernel) or Compressed RAM (XNU) growing unbounded?"
+                )}</div>
+                <div class="text-[10px] font-mono text-slate-400">${osText(
+                  "mem.pool.{nonpaged,paged}_bytes",
+                  "mem.util.slab{Unreclaimable,Reclaimable}",
+                  "mem.util.{wired,compressed} (Domain 78)"
+                )} • ▲ Rising slope is bad</div>
                 ${buildThresholdTimeSeriesSVG({
                   seriesList: [
-                    { name: osText("Nonpaged MB", "Unreclaimable MB"), data: d.memory.nonpaged_mb_history, color: "#fbbf24", fillOpacity: 0.1 },
-                    { name: osText("Paged MB", "Reclaimable MB"), data: d.memory.paged_mb_history, color: "#a78bfa", fillOpacity: 0.05 }
+                    { name: osText("Nonpaged MB", "Unreclaimable MB", "Wired MB"), data: d.memory.nonpaged_mb_history, color: "#fbbf24", fillOpacity: 0.1 },
+                    { name: osText("Paged MB", "Reclaimable MB", "Compressed MB"), data: d.memory.paged_mb_history, color: "#a78bfa", fillOpacity: 0.05 }
                   ],
                   yMin: 0,
-                  yMax: Math.max(2048, Math.ceil(d.memory.nonpaged_mb * 1.4)),
+                  yMax: Math.max(2048, Math.ceil((d.memory.nonpaged_mb || 0) * 1.4)),
                   fixedY: true,
-                  thresholds: [{ value: 1536, label: osText("1.5 GB Pool Warn", "1.5 GB Slab Warn"), style: "watch" }],
+                  thresholds: [{ value: 1536, label: osText("1.5 GB Pool Warn", "1.5 GB Slab Warn", "Wired RAM Ref"), style: "watch" }],
                   unit: "M"
                 })}
               </div>
@@ -1562,15 +1631,23 @@
         },
         {
           key: "cpu",
-          title: osText("4.2 CPU & Interrupt Impact — Per-Core DPC/ISR P50+P99, Core Busy P50+P99 & Run-Queue Load", "4.2 CPU & Interrupt Impact — Per-Core softirq+hardirq P50+P99, Core Busy P50+P99 & Run-Queue Load"),
+          title: osText(
+            "4.2 CPU & Interrupt Impact — Per-Core DPC/ISR P50+P99, Core Busy P50+P99 & Run-Queue Load",
+            "4.2 CPU & Interrupt Impact — Per-Core softirq+hardirq P50+P99, Core Busy P50+P99 & Run-Queue Load",
+            "4.2 CPU & Thermal Impact — Thermal Pressure (Mach N/A for IRQ), Core Busy P50+P99 & Run-Queue Load"
+          ),
           level: cpuLevel,
           metric: "kernel.all.cpu.dpc",
-          summary: `${osText("DPC+ISR", "IRQ")} P50=${dpcP50}% / P99=${dpcP99}% • Core Busy P50=${d.cpu.core_p50_pct}% / P99=${d.cpu.core_p99_pct}%${osText(d.hardware ? ` • Pkg=${d.hardware.pkg_temp_c}°C (${d.hardware.pkg_watts}W)${isModelled(d, "hardware") ? " (modelled)" : ""}` : "", "")}`,
+          summary: `${osText("DPC+ISR", "IRQ", "Thermal")} ${osText(`P50=${dpcP50}% / P99=${dpcP99}%`, `P50=${dpcP50}% / P99=${dpcP99}%`, `${d.cpu.thermal_pressure_state || "Nominal"} (lvl ${d.cpu.thermal_pressure_level ?? "—"})`)} • Core Busy P50=${d.cpu.core_p50_pct ?? "—"}% / P99=${d.cpu.core_p99_pct ?? "—"}%${osText(d.hardware ? ` • Pkg=${d.hardware.pkg_temp_c}°C (${d.hardware.pkg_watts}W)${isModelled(d, "hardware") ? " (modelled)" : ""}` : "", "", "")}`,
           renderBody: () => `
             <div class="grid grid-cols-1 lg:grid-cols-3 gap-3 pt-2">
               <div class="p-2.5 rounded-lg bg-slate-900/70 border border-slate-800/90 space-y-1">
-                <div class="text-xs font-bold text-slate-200">${osText("4.2A. Is a core pinned by DPC or Hardware Interrupts? (P50 &amp; P99)", "4.2A. Is a core pinned by softirq or hardirq handling? (P50 &amp; P99)")}</div>
-                <div class="text-[10px] font-mono text-slate-400">kernel.percpu.cpu.{dpc+intr} • ▲ High P99 is bad (Crit 15%)</div>
+                <div class="text-xs font-bold text-slate-200">${osText(
+                  "4.2A. Is a core pinned by DPC or Hardware Interrupts? (P50 &amp; P99)",
+                  "4.2A. Is a core pinned by softirq or hardirq handling? (P50 &amp; P99)",
+                  "4.2A. Thermal / Kernel Pressure (Mach does not export separate IRQ ticks)"
+                )}</div>
+                <div class="text-[10px] font-mono text-slate-400">${osText("kernel.percpu.cpu.{dpc+intr} • ▲ High P99 is bad (Crit 15%)", "kernel.percpu.cpu.irq.{soft,hard} • ▲ High P99 is bad (Crit 15%)", "thermal.pressure.level (Mach has no IRQ ticks) • ▲ Level >=3 Crit")}</div>
                 ${buildThresholdTimeSeriesSVG({
                   seriesList: [
                     { name: "P50 (Med Core)", data: d.cpu.dpc_p50_history, color: "#38bdf8", fillOpacity: 0.08 },
@@ -1581,7 +1658,7 @@
                   fixedY: true,
                   thresholds: [
                     { value: 8, label: "8% Watch", style: "watch" },
-                    { value: 15, label: "15% Crit (CPU-02)", shadeAbove: true }
+                    { value: 15, label: osText("15% Crit (CPU-02)", "15% Crit (CPU-02)", "15% Ref"), shadeAbove: true }
                   ]
                 })}
               </div>
@@ -1622,12 +1699,12 @@
           title: "4.3 Storage Subsystem Impact — Separate Read Latency (P50+P99) & Write Latency (P50+P99) (O'Shea Mode Split)",
           level: ioLevel,
           metric: "disk.all.read_bytes",
-          summary: `Read P50=${rP50}ms P99=${rP99}ms (mean ${d.disk.read_await_ms}ms) • Write P50=${wP50}ms P99=${wP99}ms (mean ${d.disk.write_await_ms}ms)${osText(d.storage_ext ? ` • FltMgr=${d.storage_ext.max_fltmgr_latency_us}us • NVMe=${d.storage_ext.nvme_temp_c}°C${isModelled(d, "storage_ext") ? " (modelled)" : ""}` : "", "")}`,
+          summary: `Read P50=${fmtNum(rP50, 1)}ms P99=${fmtNum(rP99, 1)}ms (mean ${fmtNum(d.disk.read_await_ms, 1)}ms) • Write P50=${fmtNum(wP50, 1)}ms P99=${fmtNum(wP99, 1)}ms (mean ${fmtNum(d.disk.write_await_ms, 1)}ms)${osText(d.storage_ext ? ` • FltMgr=${d.storage_ext.max_fltmgr_latency_us}us • NVMe=${d.storage_ext.nvme_temp_c}°C${isModelled(d, "storage_ext") ? " (modelled)" : ""}` : "", "", "")}`,
           renderBody: () => `
             <div class="grid grid-cols-1 lg:grid-cols-3 gap-3 pt-2">
               <div class="p-2.5 rounded-lg bg-slate-900/70 border border-slate-800/90 space-y-1">
                 <div class="text-xs font-bold text-slate-200">4.3A. Read Latency: P50 (Median) &amp; P99 (Tail) (ms)</div>
-                <div class="text-[10px] font-mono text-slate-400">Separate Read mode (mean=${d.disk.read_await_ms}ms) • ▲ High P99 is bad (&gt;25ms)</div>
+                <div class="text-[10px] font-mono text-slate-400">Separate Read mode (mean=${fmtNum(d.disk.read_await_ms, 1)}ms) • ▲ High P99 is bad (&gt;25ms)</div>
                 ${buildThresholdTimeSeriesSVG({
                   seriesList: [
                     { name: "Read P50", data: d.disk.r_p50_history, color: "#34d399", fillOpacity: 0.08 },
@@ -1645,7 +1722,7 @@
               </div>
               <div class="p-2.5 rounded-lg bg-slate-900/70 border border-slate-800/90 space-y-1">
                 <div class="text-xs font-bold text-slate-200">4.3B. Write Latency: P50 (Median) &amp; P99 (Tail) (ms)</div>
-                <div class="text-[10px] font-mono text-slate-400">Separate Write mode (mean=${d.disk.write_await_ms}ms) • ▲ High P99 is bad (&gt;25ms)</div>
+                <div class="text-[10px] font-mono text-slate-400">Separate Write mode (mean=${fmtNum(d.disk.write_await_ms, 1)}ms) • ▲ High P99 is bad (&gt;25ms)</div>
                 ${buildThresholdTimeSeriesSVG({
                   seriesList: [
                     { name: "Write P50", data: d.disk.w_p50_history, color: "#38bdf8", fillOpacity: 0.08 },
@@ -1662,7 +1739,7 @@
                 })}
               </div>
               <div class="p-2.5 rounded-lg bg-slate-900/70 border border-slate-800/90 space-y-1">
-                <div class="text-xs font-bold text-slate-200">4.3C. Is the PhysicalDisk queue saturated? (Busy %)</div>
+                <div class="text-xs font-bold text-slate-200">4.3C. Is the ${osText("PhysicalDisk", "block device", "IOKit disk")} queue saturated? (Busy %)</div>
                 <div class="text-[10px] font-mono text-slate-400">disk.all.active_pct • ▲ High is bad (&gt;85% queue busy)</div>
                 ${buildThresholdTimeSeriesSVG({
                   seriesList: [
@@ -1682,7 +1759,7 @@
           title: "4.4 Network & Per-Socket TCP Impact — RTT (P50+P95+P99), Send-Q (P50+P99 KB) & Retransmit Ratio (%)",
           level: netLevel,
           metric: "network.persocket.rtt",
-          summary: `RTT P50=${rttMs(rttP50)} P95=${rttMs(rttP95)} P99=${rttMs(rttP99)} • Send-Q P99=${d.network.sendq_p99_kb}KB • Retrans=${retransPct == null ? "n/a" : `${retransPct}%`}`,
+          summary: `RTT P50=${rttMs(rttP50)} P95=${rttMs(rttP95)} P99=${rttMs(rttP99)} • Send-Q P99=${fmtNum(d.network.sendq_p99_kb, 1)}KB • Retrans=${retransPct == null ? "n/a" : `${retransPct}%`}`,
           renderBody: () => `
             <div class="grid grid-cols-1 lg:grid-cols-3 gap-3 pt-2">
               <div class="p-2.5 rounded-lg bg-slate-900/70 border border-slate-800/90 space-y-1">
@@ -1775,11 +1852,11 @@
       // =====================================================================
       const headroomCharts = [
         {
-          title: osText("5A. Commit Limit Trajectory", d.memory.overcommit_mode === 2 ? "5A. Commit Limit Trajectory" : "5A. RAM + Swap Backing Trajectory"),
-          subtitle: `${osText("mem.util.commit_pct", d.memory.overcommit_mode === 2 ? "mem.util.committed_AS / commitLimit" : "mem.util.backing_pct")} • ▲ >92% OOM`,
+          title: osText("5A. Commit Limit Trajectory", d.memory.overcommit_mode === 2 ? "5A. Commit Limit Trajectory" : "5A. RAM + Swap Backing Trajectory", "5A. VM Swap + Compressor Trajectory"),
+          subtitle: `${osText("mem.util.commit_pct", d.memory.overcommit_mode === 2 ? "mem.util.committed_AS / commitLimit" : "mem.util.backing_pct", "mem.pressure.level + swap.used")} • ▲ >92% OOM`,
           metric: "mem.util.commit_pct",
-          sub: `${d.memory.commit_gb}/${d.memory.commit_limit_gb} GB`,
-          series: [{ name: osText("Commit %", d.memory.overcommit_mode === 2 ? "Commit %" : "Backing %"), data: d.memory.commit_history, color: "#a78bfa", fillOpacity: 0.14 }],
+          sub: `${d.memory.commit_gb ?? "—"}/${d.memory.commit_limit_gb ?? "—"} GB`,
+          series: [{ name: osText("Commit %", d.memory.overcommit_mode === 2 ? "Commit %" : "Backing %", "VM+Swap %"), data: d.memory.commit_history, color: "#a78bfa", fillOpacity: 0.14 }],
           yMax: 100,
           thresholds: [
             { value: 80, label: "80% Watch", style: "watch" },
@@ -1788,7 +1865,7 @@
           unit: "%"
         },
         {
-          title: worstVol ? `5B. Volume Capacity (${worstVol.mount})` : "5B. Volume Capacity (no local volume)",
+          title: worstVol ? `5B. ${osText("Volume", "Filesystem", "APFS Volume")} Capacity (${worstVol.mount})` : "5B. Volume Capacity (no local volume)",
           subtitle: "filesys.full • ▲ >90% Disk Full",
           metric: "filesys.full",
           sub: worstVol ? `${worstVol.used_gb}/${worstVol.total_gb} GB` : "not measured",
@@ -1801,11 +1878,11 @@
           unit: "%"
         },
         {
-          title: osText("5C. Executive Handles (%)", "5C. Open File Handles (%)"),
-          subtitle: osText("objects.handles / 250k • ▲ >80% Leak", "vfs.files.count / vfs.files.max • ▲ >80% Exhaustion"),
+          title: osText("5C. Executive Handles (%)", "5C. Open File Handles (%)", "5C. Open Files (vfs.files %)"),
+          subtitle: osText("objects.handles / 250k • ▲ >80% Leak", "vfs.files.count / vfs.files.max • ▲ >80% Exhaustion", "vfs.files.count / vfs.files.max • ▲ >80% Exhaustion"),
           metric: "kernel.windows.objects.handles",
-          sub: osText(`${d.memory.handles.toLocaleString()} / 250k`, `${d.memory.handles.toLocaleString()} / ${fileMaxLabel(d.memory)}`),
-          series: [{ name: osText("Handles %", "Files %"), data: d.memory.handles_pct_history, color: "#fbbf24", fillOpacity: 0.12 }],
+          sub: osText(`${fmtInt(d.memory.handles)} / 250k`, `${fmtInt(d.memory.handles)} / ${fileMaxLabel(d.memory)}`, `${fmtInt(d.memory.handles)} / ${fileMaxLabel(d.memory)}`),
+          series: [{ name: osText("Handles %", "Files %", "Open Files %"), data: d.memory.handles_pct_history, color: "#fbbf24", fillOpacity: 0.12 }],
           yMax: 100,
           thresholds: [
             { value: 80, label: "80% Watch", style: "watch" },
@@ -1853,7 +1930,7 @@
       document.getElementById("table-6a").innerHTML = `
         <div class="flex items-center justify-between">
           <span class="text-xs font-bold text-slate-200">6A. Top-5 Processes by CPU % &amp; Page Faults</span>
-          <span class="text-[11px] font-mono text-sky-400">process.psinfo.cpu_time</span>
+          <span class="text-[11px] font-mono text-sky-400">${osText("process.psinfo.cpu_time", "proc.psinfo.{utime,stime}", "proc.psinfo.{utime,stime}")}</span>
         </div>
         <table class="w-full text-left text-xs font-mono">
           <thead>
@@ -1879,8 +1956,8 @@
 
       document.getElementById("table-6b").innerHTML = `
         <div class="flex items-center justify-between">
-          <span class="text-xs font-bold text-slate-200">6B. Top-5 Processes by ${osText("Private Commit", "Private Memory")} &amp; RSS</span>
-          <span class="text-[11px] font-mono text-emerald-400">process.memory.rss</span>
+          <span class="text-xs font-bold text-slate-200">6B. Top-5 Processes by ${osText("Private Commit", "Private Memory", "Physical Footprint")} &amp; RSS</span>
+          <span class="text-[11px] font-mono text-emerald-400">${osText("process.memory.rss", "proc.memory.rss", "proc.memory.rss")}</span>
         </div>
         <table class="w-full text-left text-xs font-mono">
           <thead>
@@ -1934,7 +2011,7 @@
       // =====================================================================
       // BAND 7: EVENTS & ALERT TIMELINE (2 WIDE TIME-SERIES GRAPHS)
       // =====================================================================
-      const firedRules = (d.pmie_rules || []).filter(r => r.fired);
+      const firedRules = (d.pmie_rules || []).filter(r => r.fired && r.severity !== "INFO");
       document.getElementById("pcp-pmie-status").innerHTML = describePcp(d.pcp);
       const b7Badge = document.getElementById("band7-badge");
       if (isStale) {
@@ -1991,7 +2068,9 @@
 
       document.getElementById("pmie-rules-grid").innerHTML = (d.pmie_rules || []).map(r => {
         const unmeasured = String(r.value || "").startsWith("not measured");
-        const cls = r.fired ? (r.severity === "CRIT" ? "verdict-crit" : "verdict-warn") : "panel-card border-slate-800 text-slate-300";
+        const cls = r.fired
+          ? (r.severity === "CRIT" ? "verdict-crit" : (r.severity === "INFO" ? "verdict-watch" : "verdict-warn"))
+          : "panel-card border-slate-800 text-slate-300";
         return `
           <div class="p-2.5 rounded-xl border ${cls} flex items-center justify-between gap-2 text-xs font-mono" data-metric="${r.metric}" onmouseenter="inspectMetric(this.dataset.metric)">
             <div class="min-w-0 whitespace-normal break-words">

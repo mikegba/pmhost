@@ -42,6 +42,15 @@ def _status_color(pct: float, warn: float = 70.0, crit: float = 88.0) -> str:
     return ACCENT_BLUE
 
 
+def _fmt(val: object, spec: str = ".1f", fallback: str = "—") -> str:
+    if val is None or isinstance(val, bool):
+        return fallback
+    try:
+        return format(float(val), spec)
+    except (TypeError, ValueError):
+        return fallback
+
+
 
 def psi_prefix(snapshot: Dict) -> str:
     """The prefix "Modelled " where this host's PSI is synthesized (Windows; Linux without kernel PSI), else "".
@@ -107,7 +116,7 @@ class PmhostDesktopApp:
         self._hover_zones: List[Tuple[int, int, int, int, str]] = []
 
         self.root = tk.Tk()
-        self.root.title(self._os_text("pmhost (PCP Windows)", "pmhost (PCP Linux)"))
+        self.root.title(self._os_text("pmhost (PCP Windows)", "pmhost (PCP Linux)", "pmhost (PCP macOS)"))
         self.root.overrideredirect(True)
         self.root.attributes("-topmost", True)
         self.root.attributes("-alpha", 0.96)
@@ -242,9 +251,12 @@ class PmhostDesktopApp:
             py = self.pill_y - self.POP_H - 6
         self.popover.geometry(f"{self.POP_W}x{self.POP_H}+{px}+{py}")
 
-    def _os_text(self, windows: str, linux: str) -> str:
-        """Return the label for the OS that produced the latest snapshot."""
-        return linux if self.latest.get("platform", {}).get("os") == "linux" else windows
+    def _os_text(self, windows: str, linux: str, darwin: Optional[str] = None) -> str:
+        """Return the label for the OS that produced the latest snapshot ('windows', 'linux', or 'darwin')."""
+        os_name = str(self.latest.get("platform", {}).get("os") or "windows").strip().lower()
+        if os_name.startswith("darwin") or os_name.startswith("mac"):
+            return darwin if darwin is not None else linux
+        return linux if os_name.startswith("linux") else windows
 
     def _tick(self) -> None:
         self.latest = self.collector.sample()
@@ -280,11 +292,11 @@ class PmhostDesktopApp:
                 c.create_line(x0 + 4, self.PILL_H - 2, x1 - 4, self.PILL_H - 2, fill=ACCENT_BLUE, width=2)
 
         # 1. CPU Module
-        cpu_pct = d["cpu"]["total_pct"]
+        cpu_pct = d["cpu"].get("total_pct")
         cpu_fg = themes["cpu"]["fg"]
         c.create_text(30, 11, text="CPU", fill=TEXT_MUTED, font=("Segoe UI", 7, "bold"), anchor="w")
-        c.create_text(30, 26, text=f"{cpu_pct:.0f}%", fill=cpu_fg, font=("Consolas", 9, "bold"), anchor="w")
-        cores = d["cpu"]["cores"][:12]
+        c.create_text(30, 26, text=f"{cpu_pct:.0f}%" if cpu_pct is not None else "—", fill=cpu_fg, font=("Consolas", 9, "bold"), anchor="w")
+        cores = (d["cpu"].get("cores") or [])[:12]
         bx = 68
         for cp in cores:
             bh = max(2, int((cp / 100.0) * 22))
@@ -293,28 +305,29 @@ class PmhostDesktopApp:
         c.create_line(132, 6, 132, 34, fill=BORDER_COLOR)
 
         # 2. Memory Module (Ring Gauge + PSI color)
-        mem_pct = d["memory"]["used_pct"]
+        mem_pct = d["memory"].get("used_pct")
         mem_fg = themes["memory"]["fg"]
         c.create_oval(140, 9, 162, 31, outline=BG_PANEL, width=3)
-        c.create_arc(140, 9, 162, 31, start=90, extent=-int(mem_pct * 3.59), style=tk.ARC, outline=mem_fg, width=3)
+        if mem_pct is not None:
+            c.create_arc(140, 9, 162, 31, start=90, extent=-int(mem_pct * 3.59), style=tk.ARC, outline=mem_fg, width=3)
         c.create_text(170, 11, text="RAM", fill=TEXT_MUTED, font=("Segoe UI", 7, "bold"), anchor="w")
-        c.create_text(170, 26, text=f"{mem_pct:.0f}%", fill=mem_fg, font=("Consolas", 9, "bold"), anchor="w")
+        c.create_text(170, 26, text=f"{mem_pct:.0f}%" if mem_pct is not None else "—", fill=mem_fg, font=("Consolas", 9, "bold"), anchor="w")
         c.create_line(228, 6, 228, 34, fill=BORDER_COLOR)
 
         # 3. Disk Module
-        r_mb = d["disk"]["read_mb_s"]
-        w_mb = d["disk"]["write_mb_s"]
+        r_mb = d["disk"].get("read_mb_s")
+        w_mb = d["disk"].get("write_mb_s")
         disk_fg = themes["disk"]["fg"]
         c.create_text(236, 11, text="DISK", fill=disk_fg if themes["disk"]["level"] != "nominal" else TEXT_MUTED, font=("Segoe UI", 7, "bold"), anchor="w")
-        c.create_text(236, 26, text=f"R {r_mb:.1f}", fill=ACCENT_GREEN, font=("Consolas", 8), anchor="w")
-        c.create_text(282, 26, text=f"W {w_mb:.1f}", fill=ACCENT_AMBER, font=("Consolas", 8), anchor="w")
+        c.create_text(236, 26, text=f"R {r_mb:.1f}" if r_mb is not None else "R —", fill=ACCENT_GREEN, font=("Consolas", 8), anchor="w")
+        c.create_text(282, 26, text=f"W {w_mb:.1f}" if w_mb is not None else "W —", fill=ACCENT_AMBER, font=("Consolas", 8), anchor="w")
         c.create_line(328, 6, 328, 34, fill=BORDER_COLOR)
 
         # 4. Network & Sockets Module
-        rx = d["network"]["rx_kb_s"]
-        tx = d["network"]["tx_kb_s"]
-        rx_s = f"{rx/1024:.1f}M" if rx >= 1000 else f"{rx:.0f}K"
-        tx_s = f"{tx/1024:.1f}M" if tx >= 1000 else f"{tx:.0f}K"
+        rx = d["network"].get("rx_kb_s")
+        tx = d["network"].get("tx_kb_s")
+        rx_s = "—" if rx is None else (f"{rx/1024:.1f}M" if rx >= 1000 else f"{rx:.0f}K")
+        tx_s = "—" if tx is None else (f"{tx/1024:.1f}M" if tx >= 1000 else f"{tx:.0f}K")
         c.create_text(336, 11, text=f"▼ {rx_s}/s", fill=ACCENT_BLUE, font=("Consolas", 8, "bold"), anchor="w")
         c.create_text(336, 26, text=f"▲ {tx_s}/s", fill=ACCENT_PURPLE, font=("Consolas", 8, "bold"), anchor="w")
         estab = d["network"]["state_counts"].get("ESTAB", 0)
@@ -335,8 +348,8 @@ class PmhostDesktopApp:
             px += 9
         c.create_line(536, 6, 536, 34, fill=BORDER_COLOR)
 
-        # 6. PMIE Alerts Badge
-        fired = [r for r in d["pmie_rules"] if r["fired"]]
+        # 6. PMIE Alerts Badge (exclude non-penalizing INFO advisories)
+        fired = [r for r in d["pmie_rules"] if r.get("fired") and r.get("severity") != "INFO"]
         n_fired = len(fired)
         has_crit = any(r["severity"] == "CRIT" for r in fired)
         pmie_col = ACCENT_RED if has_crit else (ACCENT_AMBER if n_fired > 0 else ACCENT_GREEN)
@@ -453,15 +466,16 @@ class PmhostDesktopApp:
 
         if mod == "cpu":
             cpu = d["cpu"]
-            c.create_text(14, 19, text=f"CPU • kernel.all.cpu.util.total ({cpu['total_pct']:.1f}%)", fill=TEXT_MAIN, font=("Segoe UI", 10, "bold"), anchor="w")
+            c.create_text(14, 19, text=f"CPU • kernel.all.cpu.util.total ({_fmt(cpu.get('total_pct'), '.1f')}%)", fill=TEXT_MAIN, font=("Segoe UI", 10, "bold"), anchor="w")
             self._register_hover(0, 0, self.POP_W, 38, "kernel.all.cpu.util.total")
 
             c.create_text(
                 14,
                 50,
                 text=self._os_text(
-                    f"user: {cpu['user_pct']:.1f}%  |  sys: {cpu['sys_pct']:.1f}%  |  dpc: {cpu['dpc_pct']:.2f}%  |  intr: {cpu['intr_pct']:.2f}%  |  timer: {cpu['timer_ms']}ms",
-                    f"user: {cpu['user_pct']:.1f}%  |  sys: {cpu['sys_pct']:.1f}%  |  softirq: {cpu['dpc_pct']:.2f}%  |  hardirq: {cpu['intr_pct']:.2f}%  |  steal: {cpu.get('steal_pct', 0.0):.2f}%",
+                    f"user: {_fmt(cpu.get('user_pct'))}%  |  sys: {_fmt(cpu.get('sys_pct'))}%  |  dpc: {_fmt(cpu.get('dpc_pct'), '.2f')}%  |  intr: {_fmt(cpu.get('intr_pct'), '.2f')}%  |  timer: {_fmt(cpu.get('timer_ms'), '.2f')}ms",
+                    f"user: {_fmt(cpu.get('user_pct'))}%  |  sys: {_fmt(cpu.get('sys_pct'))}%  |  softirq: {_fmt(cpu.get('dpc_pct'), '.2f')}%  |  hardirq: {_fmt(cpu.get('intr_pct'), '.2f')}%  |  steal: {_fmt(cpu.get('steal_pct'), '.2f')}%",
+                    f"user: {_fmt(cpu.get('user_pct'))}%  |  sys: {_fmt(cpu.get('sys_pct'))}%  |  therm: {cpu.get('thermal_pressure_state') or 'Nominal'}  |  runq: {_fmt(cpu.get('runq_per_core'), '.2f')}",
                 ),
                 fill=TEXT_MUTED,
                 font=("Consolas", 8),
@@ -502,7 +516,7 @@ class PmhostDesktopApp:
                 mhz = freqs[idx] if idx < len(freqs) else 0
                 c.create_text(cx + 134, cy, text=f"{cp:3.0f}% {mhz}M", fill=TEXT_MAIN, font=("Consolas", 7), anchor="w")
 
-            c.create_text(14, 304, text="TOP PROCESSES (process.psinfo.cpu_time)", fill=TEXT_MUTED, font=("Segoe UI", 8, "bold"), anchor="w")
+            c.create_text(14, 304, text=f"TOP PROCESSES ({self._os_text('process.psinfo.cpu_time', 'proc.psinfo.{utime,stime}', 'proc.psinfo.{utime,stime}')})", fill=TEXT_MUTED, font=("Segoe UI", 8, "bold"), anchor="w")
             for idx, p in enumerate(d["processes"]["top_cpu"][:5]):
                 py = 322 + idx * 18
                 c.create_text(14, py, text=f"{p['name'][:26]}", fill=TEXT_MAIN, font=("Consolas", 8), anchor="w")
@@ -513,15 +527,16 @@ class PmhostDesktopApp:
 
         elif mod == "memory":
             mem = d["memory"]
-            c.create_text(14, 19, text=f"RAM • mem.util.used ({mem['used_gb']}/{mem['total_gb']} GB)", fill=TEXT_MAIN, font=("Segoe UI", 10, "bold"), anchor="w")
+            c.create_text(14, 19, text=f"RAM • mem.util.used ({_fmt(mem.get('used_gb'))}/{_fmt(mem.get('total_gb'))} GB)", fill=TEXT_MAIN, font=("Segoe UI", 10, "bold"), anchor="w")
             self._register_hover(0, 0, self.POP_W, 38, "mem.util.used")
 
             c.create_text(
                 14,
                 50,
                 text=self._os_text(
-                    f"avail: {mem['avail_gb']}G  |  cached: {mem['cache_gb']}G  |  commit_pct: {mem['commit_pct']:.1f}% ({mem['commit_gb']}/{mem['commit_limit_gb']}G)",
-                    f"avail: {mem['avail_gb']}G  |  cached: {mem['cache_gb']}G  |  backing: {mem['commit_pct']:.1f}% ({mem['commit_gb']}/{mem['commit_limit_gb']}G)",
+                    f"avail: {_fmt(mem.get('avail_gb'))}G  |  cached: {_fmt(mem.get('cache_gb'))}G  |  commit_pct: {_fmt(mem.get('commit_pct'))}% ({_fmt(mem.get('commit_gb'))}/{_fmt(mem.get('commit_limit_gb'))}G)",
+                    f"avail: {_fmt(mem.get('avail_gb'))}G  |  cached: {_fmt(mem.get('cache_gb'))}G  |  backing: {_fmt(mem.get('commit_pct'))}% ({_fmt(mem.get('commit_gb'))}/{_fmt(mem.get('commit_limit_gb'))}G)",
+                    f"avail: {_fmt(mem.get('avail_gb'))}G  |  wired: {_fmt(mem.get('nonpaged_mb'), '.0f')}M  |  vm+swap: {_fmt(mem.get('commit_pct'))}% ({mem.get('pressure_state') or 'Normal'})",
                 ),
                 fill=TEXT_MUTED,
                 font=("Consolas", 8),
@@ -534,12 +549,14 @@ class PmhostDesktopApp:
             self._draw_sparkline(c, 14, 64, self.POP_W - 28, 66, mem["history"], th["fg"], 100.0)
             self._register_hover(14, 64, self.POP_W - 14, 130, "mem.util.used")
 
+            handles_txt = f"{int(mem['handles']):,}" if isinstance(mem.get("handles"), (int, float)) else "—"
             c.create_text(
                 14,
                 146,
                 text=self._os_text(
-                    f"mem.pool.nonpaged_bytes: {mem['nonpaged_mb']:.0f} MB   |   handles: {mem['handles']:,}",
-                    f"slab unreclaimable: {mem['nonpaged_mb']:.0f} MB   |   open files: {mem['handles']:,}",
+                    f"mem.pool.nonpaged_bytes: {_fmt(mem.get('nonpaged_mb'), '.0f')} MB   |   handles: {handles_txt}",
+                    f"slab unreclaimable: {_fmt(mem.get('nonpaged_mb'), '.0f')} MB   |   open files: {handles_txt}",
+                    f"wired RAM: {_fmt(mem.get('nonpaged_mb'), '.0f')} MB   |   open files: {handles_txt}",
                 ),
                 fill=TEXT_MAIN,
                 font=("Consolas", 8, "bold"),
@@ -558,7 +575,7 @@ class PmhostDesktopApp:
             )
             self._register_hover(14, 160, 420, 180, "kernel.all.pressure.memory.some.avg")
 
-            c.create_text(14, 198, text="TOP WORKING SET PROCESSES (process.memory.rss)", fill=TEXT_MUTED, font=("Segoe UI", 8, "bold"), anchor="w")
+            c.create_text(14, 198, text=f"TOP WORKING SET PROCESSES ({self._os_text('process.memory.rss', 'proc.memory.rss', 'proc.memory.rss')})", fill=TEXT_MUTED, font=("Segoe UI", 8, "bold"), anchor="w")
             for idx, p in enumerate(d["processes"]["top_mem"][:6]):
                 py = 218 + idx * 20
                 c.create_text(14, py, text=f"{p['name'][:26]}", fill=TEXT_MAIN, font=("Consolas", 8), anchor="w")
@@ -575,7 +592,7 @@ class PmhostDesktopApp:
             c.create_text(
                 14,
                 50,
-                text=f"read_bytes: {dk['read_mb_s']:.2f} MB/s   |   write_bytes: {dk['write_mb_s']:.2f} MB/s   |   {psi_prefix(d)}PSI io.some: {d['psi']['io.some'][0]:.1f}%",
+                text=f"read_bytes: {_fmt(dk.get('read_mb_s'), '.2f')} MB/s   |   write_bytes: {_fmt(dk.get('write_mb_s'), '.2f')} MB/s   |   {psi_prefix(d)}PSI io.some: {d['psi']['io.some'][0]:.1f}%",
                 fill=TEXT_MUTED,
                 font=("Consolas", 8),
                 anchor="w",
@@ -587,9 +604,10 @@ class PmhostDesktopApp:
             self._draw_sparkline(c, 14, 64, self.POP_W - 28, 68, dk["r_history"], th["fg"], 50.0)
             c.create_text(14, 150, text="MOUNTED FILESYSTEMS (filesys.full / filesys.avail)", fill=TEXT_MUTED, font=("Segoe UI", 8, "bold"), anchor="w")
             self._register_hover(14, 142, self.POP_W - 14, 320, "filesys.full")
+            default_fstype = self._os_text("NTFS", "EXT4", "APFS")
             for idx, v in enumerate(dk["volumes"]):
                 vy = 176 + idx * 52
-                c.create_text(14, vy, text=f"filesys [{v['mount']}] ({v.get('fstype', 'NTFS').upper()})", fill=TEXT_MAIN, font=("Consolas", 9, "bold"), anchor="w")
+                c.create_text(14, vy, text=f"filesys [{v['mount']}] ({str(v.get('fstype') or v.get('fs_type') or default_fstype).upper()})", fill=TEXT_MAIN, font=("Consolas", 9, "bold"), anchor="w")
                 c.create_text(self.POP_W - 14, vy, text=f"{v['used_gb']} / {v['total_gb']} GB ({v['pct']}%)", fill=TEXT_MUTED, font=("Consolas", 8), anchor="e")
                 c.create_rectangle(14, vy + 14, self.POP_W - 14, vy + 24, fill=BG_PANEL, outline="")
                 vw = int((v["pct"] / 100.0) * (self.POP_W - 28))
@@ -602,10 +620,11 @@ class PmhostDesktopApp:
             c.create_text(14, 19, text="Network & Per-Socket (pmda_sockets Domain 154)", fill=TEXT_MAIN, font=("Segoe UI", 10, "bold"), anchor="w")
             self._register_hover(0, 0, self.POP_W, 38, "network.persocket.state")
 
+            sc = net.get("state_counts") or {}
             c.create_text(
                 14,
                 50,
-                text=f"in.bytes: {net['rx_kb_s']:.1f} KB/s  |  out.bytes: {net['tx_kb_s']:.1f} KB/s  |  ESTAB: {net['state_counts']['ESTAB']}  LISTEN: {net['state_counts']['LISTEN']}",
+                text=f"in.bytes: {_fmt(net.get('rx_kb_s'))} KB/s  |  out.bytes: {_fmt(net.get('tx_kb_s'))} KB/s  |  ESTAB: {sc.get('ESTAB', 0)}  LISTEN: {sc.get('LISTEN', 0)}",
                 fill=ACCENT_BLUE,
                 font=("Consolas", 8, "bold"),
                 anchor="w",
@@ -639,12 +658,12 @@ class PmhostDesktopApp:
             )
             c.create_text(14, 19, text=title, fill=TEXT_MAIN, font=("Segoe UI", 10, "bold"), anchor="w")
             rows = [
-                ("cpu.some", "kernel.all.pressure.cpu.some.avg", self._os_text("Runnable threads delayed by CPU / DPC", "Runnable tasks delayed waiting for a CPU")),
+                ("cpu.some", "kernel.all.pressure.cpu.some.avg", self._os_text("Runnable threads delayed by CPU / DPC", "Runnable tasks delayed waiting for a CPU", "Runnable threads delayed on XNU scheduler")),
                 ("memory.some", "kernel.all.pressure.memory.some.avg", "Threads stalled on synchronous page-ins"),
                 ("memory.full", "kernel.all.pressure.memory.full.avg", "All active threads thrashing on memory"),
-                ("io.some", "kernel.all.pressure.io.some.avg", self._os_text("Threads waiting on PhysicalDisk queue", "Tasks waiting on block I/O")),
+                ("io.some", "kernel.all.pressure.io.some.avg", self._os_text("Threads waiting on PhysicalDisk queue", "Tasks waiting on block I/O", "Threads waiting on IOKit storage queue")),
                 ("io.full", "kernel.all.pressure.io.full.avg", "Host I/O-bound across active work"),
-                ("irq.full", "kernel.all.pressure.irq.full.avg", self._os_text("CPU preempted by hardware ISRs & DPCs", "CPU consumed by hardirq & softirq handling")),
+                ("irq.full", "kernel.all.pressure.irq.full.avg", self._os_text("CPU preempted by hardware ISRs & DPCs", "CPU consumed by hardirq & softirq handling", "Thermal / kernel pressure (Mach N/A for IRQ)")),
             ]
             for idx, (key, mname, desc) in enumerate(rows):
                 ry = 56 + idx * 56
@@ -669,7 +688,7 @@ class PmhostDesktopApp:
 
         elif mod == "pmie":
             rules = d["pmie_rules"]
-            fired_count = sum(1 for r in rules if r["fired"])
+            fired_count = sum(1 for r in rules if r.get("fired") and r.get("severity") != "INFO")
             c.create_text(14, 19, text=f"pmhost rules ({fired_count} Active)", fill=TEXT_MAIN, font=("Segoe UI", 10, "bold"), anchor="w")
             c.create_text(14, 37, text=describe_pcp(d.get("pcp", {"status": "disabled"}))[:78], fill=TEXT_MUTED, font=("Consolas", 7), anchor="w")
             # Fired rules first, so a fired rule is never hidden behind a quiet one (if more than
@@ -677,7 +696,9 @@ class PmhostDesktopApp:
             for idx, r in enumerate(order_rules_for_display(rules, limit=10)):
                 ry = 54 + idx * 35
                 self._register_hover(10, ry - 6, self.POP_W - 10, ry + 26, r["metric"])
-                badge_col = (ACCENT_RED if r["severity"] == "CRIT" else ACCENT_AMBER) if r["fired"] else ACCENT_GREEN
+                badge_col = (
+                    ACCENT_RED if r["severity"] == "CRIT" else (ACCENT_BLUE if r["severity"] == "INFO" else ACCENT_AMBER)
+                ) if r["fired"] else ACCENT_GREEN
                 state_txt = r["severity"] if r["fired"] else "OK"
                 c.create_rectangle(14, ry - 2, 54, ry + 14, fill=BG_PANEL, outline=badge_col)
                 c.create_text(34, ry + 6, text=state_txt, fill=badge_col, font=("Consolas", 7, "bold"))

@@ -1,0 +1,43 @@
+// Performance Co-Pilot (PCP) pmie inference rules for macOS (pmhost / pmfleet)
+// Evaluates XNU memory pressure, interval compressor thrashing, thermal DVFS pressure,
+// APFS volume capacity, and VFS file-descriptor exhaustion.
+
+delta = 10 sec;
+
+// MAC-MEM-01: XNU Kernel Memory Pressure Verdict (level 2 = Warn, 4 = Critical)
+mac_mem_pressure_crit =
+    some_sample (
+        mem.pressure.level @0..2 >= 4
+    ) -> syslog 10 min "CRIT [MAC-MEM-01] macOS XNU memory pressure CRITICAL (Jetsam risk)";
+
+mac_mem_pressure_warn =
+    some_sample (
+        mem.pressure.level @0..2 == 2
+    ) -> syslog 10 min "WARN [MAC-MEM-01] macOS XNU memory pressure WARNING";
+
+// MAC-MEM-02: XNU VM Compressor Thrashing (PM_SEM_COUNTER is rate-converted by pmie to events/sec)
+mac_compressor_thrash =
+    mem.compressor.thrashing_detected > 0
+    -> syslog 5 min "CRIT [MAC-MEM-02] macOS VM compressor thrashing detected (%v events/sec)";
+
+// MAC-THERM-01: Thermal Pressure / DVFS Throttling (level 2 = Serious, >= 3 = Critical)
+mac_thermal_crit =
+    all_sample (
+        thermal.pressure.level @0..2 >= 3
+    ) -> syslog 10 min "CRIT [MAC-THERM-01] macOS thermal pressure CRITICAL (severe DVFS throttling)";
+
+mac_thermal_warn =
+    all_sample (
+        thermal.pressure.level @0..2 == 2
+    ) -> syslog 10 min "WARN [MAC-THERM-01] macOS thermal pressure SERIOUS";
+
+// FS-01: APFS / Mounted Block Device Filesystem Capacity >= 90% (excludes devfs/Time Machine/autofs)
+mac_apfs_full =
+    some_inst match_inst "^/dev/disk" (
+        filesys.full >= 90
+    ) -> syslog 15 min "CRIT [FS-01] macOS APFS volume capacity >= 90%: %i (%v%)";
+
+// MAC-FD-01: System-wide Open File Descriptors >= 90% of kern.maxfiles
+mac_fd_exhaustion =
+    vfs.files.max > 0 && (100 * vfs.files.count / vfs.files.max) >= 90
+    -> syslog 10 min "CRIT [MAC-FD-01] macOS open files >= 90% of kern.maxfiles";

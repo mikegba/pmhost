@@ -18,15 +18,22 @@ import ipaddress
 import json
 import os
 import platform
+import re
 import socket
 import ssl
 import stat
+import subprocess
+import sys
 import threading
 import time
 import uuid
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
+
+_IOPLATFORM_UUID_RE = re.compile(r'"IOPlatformUUID"\s*=\s*"([0-9A-Fa-f-]+)"')
+_CACHED_DARWIN_UUID: Optional[str] = None
+_DARWIN_UUID_LOCK = threading.Lock()
 
 
 def check_private_key_permissions(key_file: str) -> None:
@@ -54,6 +61,13 @@ def build_client_ssl_context(
     if cert_file:
         if key_file:
             check_private_key_permissions(key_file)
+        else:
+            # Combined PEM may hold an inline private key; enforce POSIX mode <= 0o600 if present
+            try:
+                if b"PRIVATE KEY" in Path(cert_file).read_bytes():
+                    check_private_key_permissions(cert_file)
+            except OSError:
+                pass
         ctx.load_cert_chain(certfile=cert_file, keyfile=key_file)
     return ctx
 
@@ -123,8 +137,36 @@ def sign_fleet_payload(payload_bytes: bytes, secret: str, timestamp: Optional[in
     return digest, ts
 
 
+def _read_darwin_platform_uuid() -> Optional[str]:
+    global _CACHED_DARWIN_UUID
+    with _DARWIN_UUID_LOCK:
+        if _CACHED_DARWIN_UUID:
+            return _CACHED_DARWIN_UUID
+    try:
+        proc = subprocess.run(
+            ["/usr/sbin/ioreg", "-rd1", "-c", "IOPlatformExpertDevice"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+        m = _IOPLATFORM_UUID_RE.search(proc.stdout or "")
+        if m:
+            found = m.group(1).strip()[:64]
+            with _DARWIN_UUID_LOCK:
+                _CACHED_DARWIN_UUID = found
+            return found
+    except Exception:
+        pass
+    return None
+
+
 def stable_local_machine_id() -> str:
     """Resolve a deterministic local machine identity across Linux, Windows, and macOS."""
+    if sys.platform == "darwin":
+        darwin_uuid = _read_darwin_platform_uuid()
+        if darwin_uuid:
+            return darwin_uuid
     for p in (Path("/etc/machine-id"), Path("/var/lib/dbus/machine-id")):
         try:
             val = p.read_text(encoding="utf-8").strip()
@@ -174,32 +216,57 @@ def build_fleet_heartbeat_payload(
     procs = snap.get("processes") if isinstance(snap.get("processes"), dict) else {}
     posture = snap.get("posture") if isinstance(snap.get("posture"), dict) else None
 
-    mem_full_arr = psi.get("memory.full") if isinstance(psi.get("memory.full"), list) else [0.0]
-    mem_full = float(mem_full_arr[0]) if mem_full_arr and mem_full_arr[0] is not None else 0.0
-    total_gb = float(mem.get("total_gb") or 1.0)
-    avail_gb = float(mem.get("avail_gb") or 0.0)
-    avail_pct = round(max(0.0, min(100.0, (avail_gb / max(0.001, total_gb)) * 100.0)), 2)
+    mem_full_arr = psi.get("memory.full") if isinstance(psi.get("memory.full"), list) else []
+    mem_full: Optional[float] = (
+        float(mem_full_arr[0]) if (mem_full_arr and mem_full_arr[0] is not None) else None
+    )
+    if mem.get("avail_pct") is not None:
+        avail_pct: Optional[float] = round(max(0.0, min(100.0, float(mem["avail_pct"]))), 2)
+    elif mem.get("total_gb") is not None and mem.get("avail_gb") is not None and float(mem["total_gb"]) > 0.0:
+        avail_pct = round(max(0.0, min(100.0, (float(mem["avail_gb"]) / float(mem["total_gb"])) * 100.0)), 2)
+    else:
+        avail_pct = None
 
     vols = disk.get("volumes") if isinstance(disk.get("volumes"), list) else []
-    max_fs_pct = max((float(v.get("used_pct") or 0.0) for v in vols if isinstance(v, dict)), default=0.0)
+    vol_pcts = [
+        float(v["pct"] if v.get("pct") is not None else v["used_pct"])
+        for v in vols
+        if isinstance(v, dict) and (v.get("pct") is not None or v.get("used_pct") is not None)
+    ]
+    max_fs_pct: Optional[float] = max(vol_pcts) if vol_pcts else None
     state_counts = net.get("state_counts") if isinstance(net.get("state_counts"), dict) else {}
+    collector_meta = snap.get("collector") if isinstance(snap.get("collector"), dict) else {}
 
+    r_aw = disk.get("read_await_ms")
+    w_aw = disk.get("write_await_ms")
+    if r_aw is not None or w_aw is not None:
+        storage_await: Optional[float] = max(
+            float(r_aw) if r_aw is not None else 0.0,
+            float(w_aw) if w_aw is not None else 0.0,
+        )
+    else:
+        storage_await = None
+
+    irq_raw = cpu.get("dpc_p99_pct") if cpu.get("dpc_p99_pct") is not None else cpu.get("dpc_pct")
     metrics: Dict[str, Optional[float]] = {
-        "cpu.busy_pct": float(cpu.get("total_pct") or 0.0),
-        "cpu.irq_max_pct": float(cpu.get("dpc_p99_pct") or cpu.get("dpc_pct") or 0.0),
-        "cpu.runq_per_core": float(cpu.get("runq_per_core") or 0.0),
-        "cpu.steal_pct": float(cpu.get("steal_pct") or 0.0),
+        "cpu.busy_pct": float(cpu["total_pct"]) if cpu.get("total_pct") is not None else None,
+        "cpu.irq_max_pct": float(irq_raw) if irq_raw is not None else None,
+        "cpu.runq_per_core": float(cpu["runq_per_core"]) if cpu.get("runq_per_core") is not None else None,
+        "cpu.steal_pct": float(cpu["steal_pct"]) if cpu.get("steal_pct") is not None else None,
         "psi.mem_full_pct": mem_full,
         "mem.avail_pct": avail_pct,
-        "storage.await_ms": max(
-            float(disk.get("read_await_ms") or 0.0),
-            float(disk.get("write_await_ms") or 0.0),
-        ),
-        "storage.util_pct": float(disk.get("active_pct") or 0.0),
+        "mem.swap_in_s": float(mem["swap_in_s"]) if mem.get("swap_in_s") is not None else None,
+        "storage.await_ms": storage_await,
+        "storage.util_pct": float(disk["active_pct"]) if disk.get("active_pct") is not None else None,
         "filesys.full_pct": max_fs_pct,
-        "tcp.retrans_pct": float(net["retrans_pct"]) if net.get("retrans_pct") is not None else 0.0,
+        "tcp.retrans_pct": float(net["retrans_pct"]) if net.get("retrans_pct") is not None else None,
         "tcp.srtt_ms": float(net["rtt_p50_ms"]) if net.get("rtt_p50_ms") is not None else None,
-        "socket.close_wait": float(state_counts.get("CLOSE_WAIT") or 0),
+        "net.drops_s": float(net["drops_s"]) if net.get("drops_s") is not None else None,
+        "socket.close_wait": float(state_counts.get("CLOSE-WAIT") or state_counts.get("CLOSE_WAIT") or 0),
+        "fd.util_pct": float(mem["handles_pct"]) if mem.get("handles_pct") is not None else None,
+        "agent.poll_ms": float(collector_meta["collect_ms"]) if collector_meta.get("collect_ms") is not None else None,
+        "agent.cpu_pct": float(collector_meta["cpu_host_pct"]) if collector_meta.get("cpu_host_pct") is not None else None,
+        "agent.rss_mb": float(collector_meta["rss_mb"]) if collector_meta.get("rss_mb") is not None else None,
     }
 
     slis_map: Dict[str, Optional[bool]] = {}
@@ -224,20 +291,25 @@ def build_fleet_heartbeat_payload(
                         "service": role[:32],
                         "cpu_pct": float(p.get("cpu_pct") or 0.0),
                         "rss_gb": round(float(p.get("rss_mb") or 0.0) / 1024.0, 2),
-                        "io_mb_s": 0.0,
+                        "io_mb_s": round(float(p.get("io_mb_s") or 0.0), 2),
                     }
                 )
         top_sockets: List[Dict[str, object]] = []
         for sk in (net.get("sockets") or [])[:5]:
             if isinstance(sk, dict):
+                proc_label = str(sk.get("process") or sk.get("comm") or "unknown")[:64]
                 top_sockets.append(
                     {
                         "pid": int(sk.get("pid") or 0),
-                        "process": str(sk.get("process") or "unknown")[:64],
+                        "comm": proc_label,
+                        "process": proc_label,
                         "local": str(sk.get("local") or "")[:64],
                         "remote": str(sk.get("remote") or "")[:64],
                         "state": str(sk.get("state") or "")[:16],
+                        "rtt_ms": sk.get("rtt_ms"),
                         "srtt_ms": sk.get("rtt_ms"),
+                        "sendq_kb": sk.get("sendq_kb"),
+                        "unowned": bool(sk.get("unowned", False)),
                     }
                 )
         primary_domain = "cpu"
@@ -320,8 +392,9 @@ def ship_heartbeat_once(
     if len(raw_bytes) > 256 * 1024:
         return False, "payload_exceeds_256kib"
 
+    host_hdr = f"[{hostname}]:{port}" if ":" in hostname else f"{hostname}:{port}"
     headers = {
-        "Host": f"{hostname}:{port}",
+        "Host": host_hdr,
         "Content-Type": "application/json; charset=utf-8",
         "Content-Length": str(len(raw_bytes)),
     }

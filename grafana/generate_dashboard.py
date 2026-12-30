@@ -1801,6 +1801,8 @@ def lint_dashboard(dashboard: Dict[str, Any]) -> None:
 
 if __name__ == "__main__":
     # Running this file puts grafana/ on sys.path, so the sibling module imports directly.
+    from darwin_dashboard import build_darwin_dashboard, lint_darwin_dashboard
+    from darwin_rules import write_rules as write_darwin_rules
     from linux_dashboard import build_linux_dashboard, lint_linux_dashboard
     from linux_rules import write_rules
     from windows_rules import write_rules as write_windows_rules
@@ -1818,6 +1820,13 @@ if __name__ == "__main__":
     linux_path.write_text(json.dumps(linux_dash, indent=2) + "\n", encoding="utf-8")
     print(f"Wrote {linux_path} ({linux_path.stat().st_size:,} bytes)")
 
+    darwin_dash = build_darwin_dashboard(dash)
+    lint_dashboard(darwin_dash)
+    lint_darwin_dashboard(darwin_dash)
+    darwin_path = Path(__file__).resolve().parent / "pcp_darwin_host_and_socket_health_dashboard.json"
+    darwin_path.write_text(json.dumps(darwin_dash, indent=2) + "\n", encoding="utf-8")
+    print(f"Wrote {darwin_path} ({darwin_path.stat().st_size:,} bytes)")
+
     windows_rules_path = Path(__file__).resolve().parent / "pcp_windows_slo_recording_and_alert_rules.yml"
     write_windows_rules(windows_rules_path)
     print(f"Wrote {windows_rules_path} ({windows_rules_path.stat().st_size:,} bytes)")
@@ -1825,3 +1834,7 @@ if __name__ == "__main__":
     rules_path = Path(__file__).resolve().parent / "pcp_linux_slo_recording_and_alert_rules.yml"
     write_rules(rules_path)
     print(f"Wrote {rules_path} ({rules_path.stat().st_size:,} bytes)")
+
+    darwin_rules_path = Path(__file__).resolve().parent / "pcp_darwin_slo_recording_and_alert_rules.yml"
+    write_darwin_rules(darwin_rules_path)
+    print(f"Wrote {darwin_rules_path} ({darwin_rules_path.stat().st_size:,} bytes)")

@@ -98,7 +98,7 @@ class HostTelemetryCollector:
         self._init_platform()
         # Enrichment from a pmproxy verified to describe this host (polls on its own thread;
         # PMHOST_PMPROXY=off disables it). See pcp_bridge.py for the boundary policy.
-        self.pcp_bridge = PmproxyBridge().start()
+        self.pcp_bridge = PmproxyBridge(**self._pcp_bridge_kwargs()).start()
         # Stop the poller when this collector is closed or garbage-collected (the finalizer holds
         # only the bridge's stop method, never the collector).
         self._bridge_finalizer = weakref.finalize(self, self.pcp_bridge.stop)
@@ -380,6 +380,10 @@ class HostTelemetryCollector:
         """
         return self._wall0 + (self._mono_now() - self._mono0)
 
+    def _pcp_bridge_kwargs(self) -> Dict[str, object]:
+        """Override in PmcdHostTelemetryCollector to forward TLS/auth or disable local bridge for remote targets."""
+        return {}
+
     def _init_platform(self) -> None:
         """Bind this OS's data sources (DLLs, file handles, ...).
 
@@ -602,13 +606,19 @@ class HostTelemetryCollector:
         """
         # Synthesize instantaneous PSI stall rates (rate of .total counter) + EWMA (10s, 60s, 300s)
         alphas = [1.0 - math.exp(-1.0 / 10.0), 1.0 - math.exp(-1.0 / 60.0), 1.0 - math.exp(-1.0 / 300.0)]
-        inst_cpu_some = round(max(0.0, (cpu["total_pct"] - 70.0) * 1.5) if cpu["total_pct"] > 70 else cpu["dpc_p99_pct"] * 1.6, 2)
-        inst_mem_some = round(max(0.0, (mem["used_pct"] - 75.0) * 2.2) if mem["used_pct"] > 75 else 0.0, 2)
-        inst_mem_full = round(max(0.0, (mem["commit_pct"] - 85.0) * 3.0) if mem["commit_pct"] > 85 else 0.0, 2)
-        io_mb = disk["read_mb_s"] + disk["write_mb_s"]
+        cpu_total = float(cpu.get("total_pct") or 0.0)
+        cpu_dpc_p99 = float(cpu.get("dpc_p99_pct") or 0.0)
+        mem_used = float(mem.get("used_pct") or 0.0)
+        mem_commit = float(mem.get("commit_pct") or 0.0)
+        disk_r = float(disk.get("read_mb_s") or 0.0)
+        disk_w = float(disk.get("write_mb_s") or 0.0)
+        inst_cpu_some = round(max(0.0, (cpu_total - 70.0) * 1.5) if cpu_total > 70 else cpu_dpc_p99 * 1.6, 2)
+        inst_mem_some = round(max(0.0, (mem_used - 75.0) * 2.2) if mem_used > 75 else 0.0, 2)
+        inst_mem_full = round(max(0.0, (mem_commit - 85.0) * 3.0) if mem_commit > 85 else 0.0, 2)
+        io_mb = disk_r + disk_w
         inst_io_some = round(min(100.0, io_mb * 1.8), 2)
         inst_io_full = round(min(100.0, io_mb * 1.1), 2)
-        inst_irq_full = round(min(100.0, cpu["dpc_p99_pct"]), 2)
+        inst_irq_full = round(min(100.0, cpu_dpc_p99), 2)
 
         samples = {
             "cpu.some": inst_cpu_some,
@@ -623,7 +633,7 @@ class HostTelemetryCollector:
                 self.psi[key][idx] = round(self.psi[key][idx] * (1.0 - a) + inst_val * a, 2)
 
         # Load averages (1m, 5m, 15m)
-        active_cores = (cpu["total_pct"] / 100.0) * self.ncpu
+        active_cores = (cpu_total / 100.0) * self.ncpu
         self.load_1m = round(self.load_1m * math.exp(-1 / 60) + active_cores * (1 - math.exp(-1 / 60)), 2)
         self.load_5m = round(self.load_5m * math.exp(-1 / 300) + active_cores * (1 - math.exp(-1 / 300)), 2)
         self.load_15m = round(self.load_15m * math.exp(-1 / 900) + active_cores * (1 - math.exp(-1 / 900)), 2)
@@ -761,7 +771,7 @@ class HostTelemetryCollector:
         self._augment_snapshot(result, 60)
         result["pmie_rules"] = evaluate_pmie_rules(result)
         fired_crit = sum(1 for r in result["pmie_rules"] if r["fired"] and r["severity"] == "CRIT")
-        fired_warn = sum(1 for r in result["pmie_rules"] if r["fired"] and r["severity"] != "CRIT")
+        fired_warn = sum(1 for r in result["pmie_rules"] if r["fired"] and r["severity"] == "WARN")
         self.events_history.append(float(fired_crit + fired_warn))
         self.events_crit_history.append(float(fired_crit))
         self.events_warn_history.append(float(fired_warn))
@@ -1179,7 +1189,13 @@ def _create_local_os_collector(
         from .linux_collector import LinuxHostTelemetryCollector
 
         return LinuxHostTelemetryCollector(history_len=history_len, state_path=state_path, clock=clock)
-    raise RuntimeError(f"pmhost has no telemetry backend for platform {sys.platform!r} (supported: win32, linux)")
+    if sys.platform == "darwin":
+        raise RuntimeError(
+            "On macOS, pmhost uses PCP pmcd/pmproxy as its canonical collector (--no-pmcd is not supported). "
+            "Install PCP via `brew install performancecopilot/performancecopilot/pcp-perf` and run "
+            "`./deploy/macos/install-macos.sh`."
+        )
+    raise RuntimeError(f"pmhost has no telemetry backend for platform {sys.platform!r} (supported: win32, linux, darwin via pmcd)")
 
 
 def create_collector(
@@ -1191,19 +1207,34 @@ def create_collector(
     pmcd_host: Optional[str] = None,
     pmproxy_url: Optional[str] = None,
     strict_pmcd: bool = False,
+    auth_token: Optional[str] = None,
+    allow_insecure_pmproxy: bool = False,
 ) -> HostTelemetryCollector:
-    """Return a telemetry collector (pmcd-first via pmproxy PMAPI when requested, else local OS backend)."""
+    """Return a telemetry collector (pmcd-first via pmproxy PMAPI when requested or on macOS, else local OS backend)."""
     env_pmcd = os.environ.get("PMHOST_PMCD_HOST", "").strip()
     env_strict = os.environ.get("PMHOST_STRICT_PMCD", "").strip().lower() in ("1", "true", "yes")
-    effective_strict = bool(strict_pmcd or env_strict)
-    should_use_pmcd = bool(use_pmcd) if use_pmcd is not None else bool(pmcd_host or env_pmcd)
+    is_darwin = sys.platform == "darwin"
+    if is_darwin and use_pmcd is False:
+        raise RuntimeError(
+            "On macOS, pmhost requires PCP pmcd/pmproxy (use_pmcd=False / --no-pmcd is not supported). "
+            "Install PCP via `brew install performancecopilot/performancecopilot/pcp-perf` and run "
+            "`./deploy/macos/install-macos.sh`."
+        )
+    effective_strict = bool(strict_pmcd or env_strict or is_darwin)
+    should_use_pmcd = bool(use_pmcd) if use_pmcd is not None else bool(pmcd_host or env_pmcd or is_darwin)
 
     if should_use_pmcd:
         from .pmcd_client import DEFAULT_PMCD_HOST, DEFAULT_PMPROXY_URL, is_localhost_hostspec
         from .pmcd_collector import PmcdHostTelemetryCollector
 
         target_host = (pmcd_host or env_pmcd or DEFAULT_PMCD_HOST).strip()
-        proxy_url = (pmproxy_url or os.environ.get("PMHOST_PMPROXY") or DEFAULT_PMPROXY_URL).strip()
+        raw_proxy = (pmproxy_url if pmproxy_url is not None else os.environ.get("PMHOST_PMPROXY", "")).strip()
+        proxy_url = DEFAULT_PMPROXY_URL if (not raw_proxy or raw_proxy.lower() == "off") else raw_proxy
+        effective_token = auth_token if auth_token is not None else (os.environ.get("PMHOST_PMPROXY_TOKEN") or None)
+        effective_insecure = bool(
+            allow_insecure_pmproxy
+            or os.environ.get("PMHOST_ALLOW_INSECURE_PMPROXY", "").strip().lower() in ("1", "true", "yes")
+        )
         fallback: Optional[HostTelemetryCollector] = None
         if is_localhost_hostspec(target_host) and not effective_strict:
             try:
@@ -1215,6 +1246,8 @@ def create_collector(
             pmproxy_url=proxy_url,
             strict_pmcd=effective_strict,
             fallback_collector=fallback,
+            auth_token=effective_token,
+            allow_insecure_pmproxy=effective_insecure,
             history_len=history_len,
             state_path=state_path,
             clock=clock,

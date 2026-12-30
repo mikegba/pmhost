@@ -2,8 +2,8 @@
 
 Replaces fragile binary MMV v1 struct packing with:
 1. Local atomic JSON export (`write_posture_json_atomic`) using `tempfile.mkstemp()`
-   (`O_CREAT | O_EXCL` — immune to symlink/TOCTOU overwrites) + POSIX `0o600` + `os.replace()`
-   with bounded Windows `PermissionError` retry, directly readable by upstream PCP `pmdajson`.
+   (`O_CREAT | O_EXCL` — immune to symlink/TOCTOU overwrites) + POSIX `0o640` (configurable via `mode`)
+   + `os.replace()` with bounded Windows `PermissionError` retry, directly readable by upstream PCP `pmdajson`.
 2. Remote PMAPI hydration (`parse_remote_posture_metrics`) reading `json.pmhost_posture.*`
    (or `mmv.pmhost_posture.*`) from remote `pmcd` targets so `-H remote-host` displays the
    remote host's Plane C posture rather than local workstation posture.
@@ -61,10 +61,15 @@ def _state_to_rung(lens_key: str, state: str) -> int:
     return 0
 
 
+def _is_real_number(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+
 def _rung_to_state(lens_key: str, rung: Optional[float]) -> str:
     rungs = _LENS_RUNGS[lens_key]
     if rung is None:
-        return rungs[0]
+        # Never fabricate a passing rung (rungs[0]) on partial PMAPI scrapes; use conservative middle rung.
+        return rungs[1]
     idx = max(0, min(len(rungs) - 1, int(round(rung))))
     return rungs[idx]
 
@@ -95,15 +100,26 @@ def flatten_posture_for_pmdajson(posture: Dict[str, Any]) -> Dict[str, Any]:
         "lens5_security_state": str(lenses.get("security") or "Hardened"),
         "lens6_observability_rung": _state_to_rung("observability", str(lenses.get("observability") or "Diagnosable")),
         "lens6_observability_state": str(lenses.get("observability") or "Diagnosable"),
-        "days_to_eos": int(days_to_eos) if isinstance(days_to_eos, (int, float)) else 365,
-        "reboot_pending": 1 if bool(patch.get("pending_reboot")) else 0,
+        "days_to_eos": int(days_to_eos) if _is_real_number(days_to_eos) else None,
+        "reboot_pending": 1
+        if bool(
+            patch.get("reboot_pending")
+            if patch.get("reboot_pending") is not None
+            else patch.get("pending_reboot")
+        )
+        else 0,
         "kev_count": len(kev_cves),
-        "patch_latency_days": round(float(patch_latency), 1) if isinstance(patch_latency, (int, float)) else 0.0,
+        "patch_latency_days": round(float(patch_latency), 1) if _is_real_number(patch_latency) else None,
         "failed_controls_count": len(failed_ctrls),
     }
 
 
-def write_posture_json_atomic(posture: Dict[str, Any], target_path: str | os.PathLike) -> Path:
+def write_posture_json_atomic(
+    posture: Dict[str, Any],
+    target_path: str | os.PathLike,
+    *,
+    mode: int = 0o640,
+) -> Path:
     """Atomically write flattened Plane C posture JSON using O_CREAT|O_EXCL temp file + os.replace()."""
     dest = Path(target_path)
     if dest.is_symlink():
@@ -116,7 +132,7 @@ def write_posture_json_atomic(posture: Dict[str, Any], target_path: str | os.Pat
     tmp_path = Path(tmp_name)
     try:
         if os.name != "nt":
-            os.fchmod(fd, 0o600)
+            os.fchmod(fd, int(mode))
         with os.fdopen(fd, "wb") as fh:
             fh.write(payload)
             fh.flush()
@@ -197,6 +213,7 @@ def parse_remote_posture_metrics(
         },
         "patch": {
             "state": patch_state,
+            "reboot_pending": bool(reboot_pending and reboot_pending >= 0.5),
             "pending_reboot": bool(reboot_pending and reboot_pending >= 0.5),
             "kev_count": n_kev,
             "kev_cves": [f"REMOTE-KEV-{i + 1}" for i in range(min(n_kev, 10))],

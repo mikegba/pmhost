@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import csv
 import os
+import re
 import shutil
+import socket
 import subprocess
 import threading
 import time
@@ -36,8 +38,115 @@ DEFAULT_ARCHIVE_METRICS: Tuple[str, ...] = (
     "disk.dev.await",
     "network.tcp.retrans_pct",
 )
+DARWIN_ARCHIVE_METRICS: Tuple[str, ...] = (
+    "darwin.pressure.cpu.some",
+    "darwin.pressure.memory.full",
+    "darwin.pressure.io.full",
+    "darwin.disk.all.await",
+    "filesys.full",
+    "network.tcp.retrans_pct",
+)
+_NANOSECOND_UNIT_TOKENS = frozenset({"ns", "nsec", "nsecs", "nanosec", "nanosecs", "nanosecond", "nanoseconds"})
 _MAX_ARCHIVE_FILES = 64
 _MAX_LINE_BYTES = 16384
+
+
+_INLINE_UNIT_RE = re.compile(r"\(([^()]+)\)\s*$")
+
+
+def resolve_darwin_derived_config() -> Optional[Path]:
+    """Return the bundled macOS PCP derived metrics config (`darwin.conf`) if present."""
+    cand = Path(__file__).resolve().parent.parent / "deploy" / "macos" / "darwin.conf"
+    if cand.is_file():
+        return cand
+    return None
+
+
+def _resolve_system_derived_dir(env: Dict[str, str]) -> Optional[Path]:
+    """Locate PCP's default `$PCP_VAR_DIR/config/derived` directory so augmenting PCP_DERIVED_CONFIG never clobbers it."""
+    candidates: List[Path] = []
+    pcp_var = env.get("PCP_VAR_DIR", "").strip()
+    if pcp_var:
+        candidates.append(Path(pcp_var) / "config" / "derived")
+    candidates.extend(
+        [
+            Path("/var/lib/pcp/config/derived"),
+            Path("/opt/homebrew/var/lib/pcp/config/derived"),
+            Path("/usr/local/var/lib/pcp/config/derived"),
+        ]
+    )
+    for cand in candidates:
+        try:
+            if cand.is_dir():
+                return cand
+        except OSError:
+            continue
+    return None
+
+
+def _build_pmrep_env(derived_config: Optional[Path] = None) -> Dict[str, str]:
+    """Return subprocess env with PCP_DERIVED_CONFIG safely augmented to preserve system derived metrics.
+
+    Respects an explicit ``PCP_DERIVED_CONFIG=""`` opt-out in ``os.environ`` (never overrides it).
+    When ``PCP_DERIVED_CONFIG`` is unset, prepends the resolved system ``$PCP_VAR_DIR/config/derived``
+    directory (if present) ahead of ``darwin.conf`` so Linux/Windows derived configs remain loaded.
+    """
+    env = dict(os.environ)
+    if "PCP_DERIVED_CONFIG" in env and env["PCP_DERIVED_CONFIG"] == "":
+        return env
+    conf = derived_config if derived_config is not None else resolve_darwin_derived_config()
+    if conf is not None and conf.is_file():
+        sep = ";" if os.name == "nt" else ":"
+        existing = env.get("PCP_DERIVED_CONFIG", "").strip()
+        conf_str = str(conf)
+        if not existing:
+            sys_dir = _resolve_system_derived_dir(env)
+            if sys_dir is not None and str(sys_dir) != conf_str:
+                env["PCP_DERIVED_CONFIG"] = f"{sys_dir}{sep}{conf_str}"
+            else:
+                env["PCP_DERIVED_CONFIG"] = conf_str
+        elif conf_str not in existing.split(sep):
+            env["PCP_DERIVED_CONFIG"] = f"{existing}{sep}{conf_str}"
+    return env
+
+
+def _archive_disk_await_is_nanosec(
+    archive_path: Path,
+    *,
+    pminfo_bin: Optional[str] = None,
+    env: Optional[Dict[str, str]] = None,
+    timeout_sec: float = 2.0,
+) -> bool:
+    """Inspect archive descriptor for `disk.dev.await`; return True if units are nanoseconds (PCP-BUG-04)."""
+    exe = pminfo_bin or shutil.which("pminfo")
+    if not exe:
+        return False
+    try:
+        res = subprocess.run(
+            [exe, "-a", str(archive_path), "-d", "--", "disk.dev.await"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=max(0.5, float(timeout_sec)),
+            shell=False,
+            env=env,
+        )
+        out = (res.stdout or "").lower()
+        return ("nanosec" in out or "nsec" in out) and "millisec" not in out
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _is_nanosecond_unit_cell(unit_cell: str) -> bool:
+    tok = unit_cell.strip().lower().split("/")[0].strip()
+    return tok in _NANOSECOND_UNIT_TOKENS
+
+
+def _extract_inline_unit(header_name: str) -> str:
+    """Extract inline unit token emitted by `pmrep -o csv --csv-unit-info`, e.g. `disk.dev.await[disk0](nanosec)`."""
+    m = _INLINE_UNIT_RE.search(header_name.strip())
+    return m.group(1).strip() if m else ""
 
 
 def _default_unavailable_payload(
@@ -109,6 +218,18 @@ def discover_pmlogger_archives(
     if not root.is_dir():
         return []
 
+    # Auto-resolve `<archive_dir>/<short_hostname>` (e.g. `$PCP_LOG_DIR/pmlogger` on macOS launchd)
+    # when the parent directory has no direct `.meta` files of its own.
+    short_host = socket.gethostname().split(".", 1)[0].strip()
+    if short_host and not short_host.startswith("-") and not any(root.glob("*.meta")):
+        host_sub = root / short_host
+        try:
+            real_sub = host_sub.resolve(strict=True)
+            if real_sub.is_dir() and _is_within_root(root, real_sub) and any(real_sub.glob("*.meta")):
+                root = real_sub
+        except OSError:
+            pass
+
     validated: List[Tuple[float, Path]] = []
     try:
         candidates = sorted(root.rglob("*.meta"))
@@ -125,15 +246,21 @@ def discover_pmlogger_archives(
             if _has_leading_dash_component(rel):
                 continue
 
-            # Post-open realpath & inode check against TOCTOU symlink swap
-            st_before = os.stat(real_meta)
-            with open(real_meta, "rb") as fh:
-                real_opened = Path(os.path.realpath(fh.name))
-                if not _is_within_root(root, real_opened):
-                    continue
-                if os.name != "nt":
-                    st_fd = os.fstat(fh.fileno())
+            # Post-open realpath & inode check against TOCTOU symlink swap (O_NOFOLLOW on POSIX)
+            st_before = os.lstat(real_meta)
+            if os.name != "nt":
+                flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                fd = os.open(str(real_meta), flags)
+                try:
+                    st_fd = os.fstat(fd)
                     if (st_fd.st_dev, st_fd.st_ino) != (st_before.st_dev, st_before.st_ino):
+                        continue
+                finally:
+                    os.close(fd)
+            else:
+                with open(real_meta, "rb") as fh:
+                    real_opened = Path(os.path.realpath(fh.name))
+                    if not _is_within_root(root, real_opened):
                         continue
 
             meta_str = str(real_meta)
@@ -143,10 +270,13 @@ def discover_pmlogger_archives(
             if not _is_within_root(root, base_path) or base_path.name.startswith("-"):
                 continue
 
-            # Verify companion volume/index files if present also stay inside root
+            # Verify ALL companion volume/index files (.index, .0, .1, .2, .meta.*, ...) stay inside root
             companion_escape = False
-            for suffix in (".index", ".0", ".0.xz", ".0.zst", ".0.gz"):
-                comp = Path(f"{base_path}{suffix}")
+            try:
+                companions = list(base_path.parent.glob(f"{base_path.name}.*"))
+            except OSError:
+                companions = []
+            for comp in companions:
                 if comp.exists() or comp.is_symlink():
                     try:
                         real_comp = comp.resolve(strict=True)
@@ -197,7 +327,7 @@ def _classify_column(header_name: str) -> Optional[str]:
         return "mem_avail"
     if "pressure.io.full" in h or "psi.io.full" in h or h == "io.full":
         return "io_full"
-    if "disk.dev.await" in h or "disk.await" in h or "storage.await" in h:
+    if "disk.dev.await" in h or "disk.all.await" in h or "disk.await" in h or "storage.await" in h:
         return "disk_await"
     if "filesys.full" in h:
         return "filesys_full"
@@ -273,19 +403,32 @@ def stream_parse_pmrep_csv(
         if not row:
             continue
         if not header_seen:
-            # Skip any pmrep units/preamble line that doesn't contain Time/metric columns
+            # Skip any pmrep units/preamble line that doesn't contain Time/metric columns.
+            # Also reject inline nanosecond disk_await headers from `pmrep -o csv --csv-unit-info`
+            # (e.g., `disk.dev.await[disk0](nanosec)`) so PCP-BUG-04 ns counters are never misjudged as ms.
             kinds = []
             for idx, col in enumerate(row):
                 k = _classify_column(col)
                 if k is not None:
+                    if k == "disk_await" and _is_nanosecond_unit_cell(_extract_inline_unit(col)):
+                        continue
                     kinds.append((idx, k))
             if kinds or row[0].strip().lower() in ("time", "timestamp"):
                 col_kinds = kinds
                 header_seen = True
             continue
 
-        # Skip pmrep's optional second header line (units row like ",pct,ms,...")
+        # Inspect and skip pmrep's optional second header line (units row like ",pct,ms,..." or ",nanosec").
+        # Guard against PCP-BUG-04: reject nanosecond `disk.dev.await` columns so raw ns counters are
+        # never misjudged against the 50ms threshold (minutes with only rejected ns await become unknown).
         if total_rows == 0 and row[0].strip() == "" and all(_parse_float(c) is None for c in row[1:]):
+            filtered_kinds: List[Tuple[int, str]] = []
+            for idx, kind in col_kinds:
+                unit_cell = row[idx] if idx < len(row) else ""
+                if kind == "disk_await" and _is_nanosecond_unit_cell(unit_cell):
+                    continue
+                filtered_kinds.append((idx, kind))
+            col_kinds = filtered_kinds
             continue
 
         if total_rows >= horizon_min:
@@ -399,15 +542,37 @@ def query_pmlogger_horizon(
     if not safe_metrics:
         safe_metrics = list(DEFAULT_ARCHIVE_METRICS)
 
+    darwin_conf = resolve_darwin_derived_config()
+    pminfo_env = _build_pmrep_env(darwin_conf)
+    # Guard against stock macOS PCP-BUG-04: if ANY archive in the folio has nanosec disk.dev.await,
+    # substitute Darwin derived archive metrics (or swap disk.dev.await -> darwin.disk.all.await).
+    if "disk.dev.await" in safe_metrics and any(
+        _archive_disk_await_is_nanosec(arch, env=pminfo_env) for arch in archives
+    ):
+        if tuple(safe_metrics) == DEFAULT_ARCHIVE_METRICS:
+            safe_metrics = list(DARWIN_ARCHIVE_METRICS)
+        else:
+            safe_metrics = [
+                "darwin.disk.all.await" if m == "disk.dev.await" else m for m in safe_metrics
+            ]
+
+    # Preserve libpcp's native $PCP_VAR_DIR/config/derived auto-discovery by passing `-e <darwin.conf>`
+    # to pmrep rather than clobbering PCP_DERIVED_CONFIG (unless caller explicitly opted out with "").
+    sub_env = dict(os.environ)
     cmd = [
         pmrep_exe,
         "-o",
         "csv",
+        "--csv-unit-info",
+        "-5",
+        "-I",
         "-t",
         "60sec",
         "-S",
         "-28days",
     ]
+    if darwin_conf is not None and darwin_conf.is_file() and sub_env.get("PCP_DERIVED_CONFIG") != "":
+        cmd.extend(["-e", str(darwin_conf)])
     for arch in archives:
         cmd.extend(["-a", str(arch)])
     cmd.extend(["--", *safe_metrics])
@@ -433,6 +598,7 @@ def query_pmlogger_horizon(
             encoding="utf-8",
             errors="replace",
             shell=False,
+            env=sub_env,
         )
         timer.start()
         assert proc.stdout is not None

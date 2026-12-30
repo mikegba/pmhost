@@ -39,6 +39,18 @@ class FakePmproxy:
             return self.fail_with
         if "/pmapi/context" in url:
             return {"context": 1, "labels": self.labels}
+        if "/pmapi/metric" in url:
+            return {
+                "metrics": [
+                    {"name": "pmcd.agent.status"},
+                    {"name": "pmcd.pmie.numrules"},
+                    {"name": "pmcd.pmie.eval.true"},
+                    {"name": "pmcd.pmie.eval.false"},
+                    {"name": "pmcd.pmie.eval.unknown"},
+                    {"name": "pmcd.pmie.configfile"},
+                    {"name": "disk.s2d.read_cache_hit_pct"},
+                ]
+            }
         if "/pmapi/indom" in url and "agent.status" in url:
             return {"instances": [{"instance": 60, "name": "linux"}, {"instance": 3, "name": "proc"}, {"instance": 154, "name": "sockets"}]}
         if "/pmapi/indom" in url:
